@@ -5,6 +5,7 @@ const { chromium } = require("playwright"),
   try {
     const p = await browser.newPage({ viewport: { width: 360, height: 800 } });
     p.setDefaultTimeout(3500);
+    let recentContext = false;
     let output = { mode: "local", address: "" };
     const receivers = ["00:11:22:33:44:55", "11:22:33:44:55:66"].map(
       address => ({ name: "Колонка", address, paired: true }),
@@ -33,12 +34,14 @@ const { chromium } = require("playwright"),
         pcm.writeInt16LE(1024);
         return route.fulfill({contentType: "application/octet-stream", body: pcm});
       }
+      if (path === "/api/profile") recentContext = data.recent_context;
       let v = { ok: true };
       if (path === "/api/status")
         v = {
           profile: {
             name: "Железяка",
             voice: "luciernaga",
+            recent_context: recentContext,
             devices: [{ name: "Свет", type: "Освещение", actions: [
               {id:"light_on",name:"Включить",phrases:["включи свет"],method:"GET",url:"http://lamp/on"}
             ] }],
@@ -180,7 +183,18 @@ const { chromium } = require("playwright"),
         assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
         await click("#micClear");
         assert.equal(await p.getAttribute("#micAudio", "src"), null);
+        assert.equal(await p.isChecked("#recentContext"), false);
+        await p.check("#recentContext");
         await click("#profile button");
+        await p.waitForSelector("#toast:text('Настройки ассистента сохранены')");
+        assert.equal(recentContext, true);
+        await p.reload();
+        await click("[data-page=assistant]");
+        assert.equal(await p.isChecked("#recentContext"), true);
+        await p.uncheck("#recentContext");
+        await click("#profile button");
+        await p.waitForSelector("#toast:text('Настройки ассистента сохранены')");
+        assert.equal(recentContext, false);
       }
     }
     assert.equal(await p.inputValue("#password"), "");

@@ -10,6 +10,8 @@ pub struct Profile {
     pub devices: Vec<devices::Device>,
     pub name: String,
     pub voice: String,
+    #[serde(default)]
+    pub recent_context: bool,
     pub phrases: BTreeMap<String, Vec<String>>,
 }
 impl Default for Profile {
@@ -26,6 +28,7 @@ impl Default for Profile {
         Self {
             name: "Железяка".into(),
             voice: "luciernaga".into(),
+            recent_context: false,
             devices: Vec::new(),
             phrases,
         }
@@ -176,10 +179,12 @@ fn old_profile_keeps_settings_without_creating_devices() {
     let mut old = json!(Profile::default());
     assert_eq!(old["devices"], json!([]));
     old.as_object_mut().unwrap().remove("devices");
+    old.as_object_mut().unwrap().remove("recent_context");
     old["name"] = json!("Колонка");
     old["phrases"]["light_on"] = json!(["Зажги Лампу"]);
     old["phrases"]["light_off"] = json!([]);
     let p = Profile::from_disk(old).unwrap();
+    assert!(!p.recent_context);
     assert_eq!(p.name, "Колонка");
     assert!(p.devices.is_empty());
     assert!(!p.phrases.contains_key("light_on"));
@@ -188,8 +193,10 @@ fn old_profile_keeps_settings_without_creating_devices() {
 #[test]
 fn saved_devices_keep_unique_phrases() {
     let mut saved = json!(Profile::default());
+    saved["recent_context"] = json!(true);
     saved["devices"] = json!([devices::test_device()]);
     let mut p = Profile::from_disk(saved.clone()).unwrap();
+    assert!(p.recent_context);
     assert_eq!(json!(p.devices), saved["devices"]);
     p.devices[0].actions[0].phrases.push("Пауза".into());
     assert!(p.validate().is_none());

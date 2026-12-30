@@ -113,6 +113,7 @@ async function load() {
     v.radio === null;
   $("brand").textContent = $("name").value = v.profile.name;
   $("voice").value = v.profile.voice;
+  $("recentContext").checked = v.profile.recent_context === true;
   for (const [key, items] of Object.entries(v.profile.phrases))
     $("cmd_" + key).value = items.join(", ");
   $("deviceList").replaceChildren();
@@ -444,7 +445,12 @@ form("profile", async () => {
   const phrases = {};
   for (const key in labels)
     phrases[key] = variants(val("cmd_" + key));
-  await api("profile", { name: val("name"), voice: val("voice"), phrases });
+  await api("profile", {
+    name: val("name"),
+    voice: val("voice"),
+    recent_context: $("recentContext").checked,
+    phrases,
+  });
   $("brand").textContent = val("name");
   note("Настройки ассистента сохранены");
 });

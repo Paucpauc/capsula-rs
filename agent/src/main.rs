@@ -191,10 +191,10 @@ impl Agent {
             return;
         }
         self.finish();
-        let count = if voice {
+        let (background, count) = if voice {
             self.worker
                 .as_ref()
-                .map(wake::Worker::wake_samples)
+                .map(|w| (w.session.background(), w.wake_samples()))
                 .unwrap_or_default()
         } else {
             Default::default()
@@ -212,7 +212,7 @@ impl Agent {
             .parked
             .take()
             .and_then(|mut s| s.resume().then_some(s))
-            .unwrap_or_else(|| Live::start(self.data.context(), None));
+            .unwrap_or_else(|| Live::start(self.data.context(), background, None));
         if !audio.is_empty() {
             live.audio(audio);
         }
@@ -376,6 +376,7 @@ impl Agent {
                 "say" | "ask" => {
                     self.live = Some(Live::start(
                         Value::Null,
+                        String::new(),
                         Some((item["action"] == "ask", value.into())),
                     ));
                     self.duck = Sound::open(true);

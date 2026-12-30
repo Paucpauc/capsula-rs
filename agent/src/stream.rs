@@ -23,12 +23,41 @@ struct Event {
 pub struct Session {
     pub detector: Detector,
     transcript: crate::diagnostics::Transcript,
+    background: Option<std::collections::VecDeque<(f64, String)>>,
     rate: crate::diagnostics::Rate,
     line: Vec<u8>,
     pending: Vec<u8>,
     pub frames: u64,
 }
 impl Session {
+    pub fn new(recent_context: bool) -> Self {
+        Self {
+            background: recent_context.then(Default::default),
+            ..Self::default()
+        }
+    }
+
+    fn trim_background(&mut self) {
+        if let Some(history) = &mut self.background {
+            let cutoff = self.frames as f64 / 16000. - 30.;
+            while history.front().is_some_and(|(t, _)| *t < cutoff) {
+                history.pop_front();
+            }
+        }
+    }
+
+    pub fn background(&self) -> String {
+        let Some(history) = &self.background else {
+            return String::new();
+        };
+        history
+            .iter()
+            .take_while(|(t, _)| *t < self.detector.last_name)
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn receive(&mut self, buf: &[u8]) -> Result<bool, ()> {
         let mut changed = false;
         for chunk in buf.split_inclusive(|&b| b == b'\n') {
@@ -55,6 +84,11 @@ impl Session {
                         for (word, score) in words.iter_mut().zip(scores) {
                             word.score = score;
                         }
+                    }
+                    // Each partial revises the overlapping suffix of a sliding five-second window.
+                    if let (Some(history), Some(first)) = (&mut self.background, words.first()) {
+                        history.truncate(history.partition_point(|(t, _)| *t < first.start));
+                        history.extend(words.iter().map(|w| (w.start, w.text.clone())));
                     }
                     self.transcript.observe(&self.detector.voice, &words);
                     self.detector.update(words, self.frames);
@@ -99,6 +133,7 @@ impl Session {
                 ) => {}
             Err(e) => return Err(e),
         }
+        self.trim_background();
         self.rate
             .observe(self.sent(), self.pending.len(), &self.detector.voice);
         Ok(self.detector.poll(self.frames))
@@ -169,6 +204,40 @@ mod commands {
                 .vad(t, if (544..=832).contains(&t) { p } else { 0.0 });
         }
         s
+    }
+
+    #[test]
+    fn optional_background_merges_revisions_and_excludes_wake() {
+        for enabled in [false, true] {
+            let mut s = Session::new(enabled);
+            for tail in [
+                json!([{"text":"давно","start":1.0}]),
+                json!([{"text":"поездка","start":9.0}]),
+                json!([{"text":"в","start":29.0},{"text":"Ом","start":29.4}]),
+                json!([{"text":"в","start":29.0},{"text":"Омск","start":29.4},{"text":"Маруся","start":32.0},{"text":"когда","start":32.5}]),
+            ] {
+                s.frames = (tail.as_array().unwrap().last().unwrap()["start"]
+                    .as_f64()
+                    .unwrap()
+                    * 16000.) as u64;
+                let line = json!([{"type":"partial","tail":tail}]);
+                s.receive(format!("{line}\n").as_bytes()).unwrap();
+                s.trim_background();
+            }
+            assert_eq!(s.detector.poll(s.frames), Some(Wake));
+            assert_eq!(
+                s.background(),
+                if enabled {
+                    "поездка в Омск"
+                } else {
+                    ""
+                }
+            );
+            assert_eq!(s.background.is_some(), enabled);
+            s.frames += 31 * 16000;
+            s.trim_background();
+            assert!(s.background().is_empty());
+        }
     }
 
     #[test]

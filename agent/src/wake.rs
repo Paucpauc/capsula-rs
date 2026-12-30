@@ -68,7 +68,8 @@ impl Worker {
         } else {
             "/home/tinyasr/stream"
         });
-        let hints = profile::current().commands();
+        let profile = profile::current();
+        let hints = profile.commands();
         println!("TinyASR command hints={}", hints.lines().count());
         cmd.env("CAPSULA_COMMANDS", hints)
             .current_dir(ROOT)
@@ -103,14 +104,14 @@ impl Worker {
             path,
             child,
             listener,
-            session: Session::default(),
+            session: Session::new(profile.recent_context),
             conn: None,
             started: Instant::now(),
         })
     }
     pub fn park(&mut self) {
         self.conn = None;
-        self.session = Session::default();
+        self.session = Session::new(profile::current().recent_context);
         self.started = Instant::now();
     }
     pub fn tick(&mut self, pcm: &[u8]) -> Option<Option<detect::Action>> {
