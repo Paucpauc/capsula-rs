@@ -1,0 +1,582 @@
+"use strict";
+const $ = (id) => document.getElementById(id),
+  val = (id) => $(id).value.trim();
+let page = "sound",
+  toastTimer,
+  polling,
+  busy = false,
+  flow = 0,
+  editing = false;
+function note(text, bad = false) {
+  clearTimeout(toastTimer);
+  $("toast").textContent = text;
+  $("toast").classList.toggle("bad", bad);
+  $("toast").hidden = false;
+  toastTimer = setTimeout(() => ($("toast").hidden = true), bad ? 6500 : 2800);
+}
+function lock() {
+  clearInterval(polling);
+  flow++;
+  $("panel").hidden = $("out").hidden = true;
+  $("lock").hidden = false;
+  $("auth").hidden = true;
+  document.querySelectorAll("input,textarea").forEach((e) => {
+    if (e.type !== "range") e.value = "";
+  });
+  ["facts", "notes", "title", "artist", "paircode"].forEach(
+    (id) => ($(id).textContent = ""),
+  );
+  $("deviceList").replaceChildren();
+  ++outputRevision;
+  $("receiver").replaceChildren(new Option("Капсула", ""));
+  showOutput({ mode: "local", address: "" }, true);
+  $("btSaved").replaceChildren();
+  $("btNearby").replaceChildren();
+  $("btState").textContent = "";
+  $("brand").textContent = "Капсула Мини";
+}
+async function api(path, body = {}) {
+  const res = await fetch("/api/" + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  if (res.status === 403) {
+    lock();
+    throw Error("Войдите по коду с колонки");
+  }
+  if (res.status === 413) throw Error("Слишком много данных");
+  const v = await res.json();
+  if (!res.ok) throw Error(v.error || "Ошибка запроса");
+  return v;
+}
+const action = (name, args = {}) => api("action", { name, args });
+async function run(button, fn) {
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    await fn();
+  } catch (e) {
+    note(e.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+function click(id, fn) {
+  $(id).onclick = () => run($(id), fn);
+}
+function form(id, fn) {
+  $(id).onsubmit = (e) => {
+    e.preventDefault();
+    run(e.submitter || $(id).querySelector("button"), fn);
+  };
+}
+const labels = {
+  wake: "Активация",
+  end: "Завершить разговор",
+  up: "Громче",
+  down: "Тише",
+  pause: "Пауза",
+  play: "Продолжить",
+  next: "Следующий трек",
+  previous: "Предыдущий трек",
+};
+const elem = (tag, text) => {
+  const e = document.createElement(tag);
+  e.textContent = text;
+  return e;
+};
+for (const [key, label] of Object.entries(labels)) {
+  const el = elem("label", label),
+    input = document.createElement("textarea");
+  input.rows = key === "next" ? 3 : 2;
+  input.id = "cmd_" + key;
+  el.append(input);
+  $("phrases").append(el);
+}
+async function load() {
+  const v = await api("status");
+  $("lock").hidden = true;
+  $("panel").hidden = $("out").hidden = false;
+  $("authbox").hidden = true;
+  $("hasKey").textContent = v.key ? "Ключ задан" : "Нет ключа";
+  $("hasMusic").textContent = v.music ? "Токен задан" : "Нет токена";
+  for (const k of ["address", "login", "log"]) $(k).value = v[k];
+  $("logging").checked = v.logging;
+  $("clear").checked = false;
+  $("password").disabled = false;
+  $("password").placeholder = v.password ? "Пароль задан" : "Без пароля";
+  $("sources").value = v.radio ?? "";
+  $("sources").disabled = $("list").querySelector("button").disabled =
+    v.radio === null;
+  $("brand").textContent = $("name").value = v.profile.name;
+  $("voice").value = v.profile.voice;
+  for (const [key, items] of Object.entries(v.profile.phrases))
+    $("cmd_" + key).value = items.join(", ");
+  $("deviceList").replaceChildren();
+  v.profile.devices.forEach(addDevice);
+  show(page);
+  clearInterval(polling);
+  polling = setInterval(() => {
+    if (!document.hidden) refresh();
+  }, 4000);
+}
+click("code", async () => {
+  await api("code");
+  $("auth").hidden = false;
+  $("code").textContent = "Показать новый код";
+  $("pin").focus();
+});
+form("auth", async () => {
+  await api("login", { pin: val("pin") });
+  $("pin").value = "";
+  await load();
+});
+click("out", async () => {
+  await api("logout");
+  lock();
+});
+function show(id) {
+  page = id;
+  document.querySelectorAll("section").forEach((s) => (s.hidden = s.id !== id));
+  document
+    .querySelectorAll("nav button")
+    .forEach((b) =>
+      b.setAttribute("aria-pressed", String(b.dataset.page === id)),
+    );
+  if (id === "sound") loadOutputs();
+  if (id === "bluetooth") bluetooth("status");
+  if (id === "memory") memory().catch((e) => note(e.message, true));
+  refresh();
+}
+document
+  .querySelectorAll("nav button")
+  .forEach((b) => (b.onclick = () => show(b.dataset.page)));
+async function refresh() {
+  if (busy || $("panel").hidden) return;
+  busy = true;
+  try {
+    if (page !== "sound") {
+      await api("ping");
+      return;
+    }
+    const revision = outputRevision;
+    const v = await action("state");
+    if ($("panel").hidden) return;
+    if (v.output && revision === outputRevision && !outputBusy) showOutput(v.output);
+    $("source").textContent =
+      { wave: "Моя волна", radio: "Радио", bluetooth: "Bluetooth" }[v.source] ||
+      "Плеер";
+    $("playstate").textContent =
+      {
+        playing: "Играет",
+        paused: "На паузе",
+        buffering: "Загрузка",
+        idle: "Остановлен",
+      }[v.status] || "Недоступен";
+    $("title").textContent =
+      v.title ||
+      v.display_title ||
+      v.station ||
+      (v.status === "idle" ? "Выберите источник" : $("source").textContent);
+    $("artist").textContent = [
+      v.artist,
+      v.station !== $("title").textContent ? v.station : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const playing = ["playing", "buffering"].includes(v.status);
+    $("sound").classList.toggle("active", playing);
+    $("toggle").dataset.action = playing ? "pause" : "resume";
+    $("toggle").setAttribute("aria-label", playing ? "Пауза" : "Продолжить");
+    $("icon").setAttribute(
+      "d",
+      playing ? "M5 4h5v16H5zm9 0h5v16h-5z" : "M6 3v18l15-9z",
+    );
+    if (!editing && v.volume != null) {
+      $("vol").value = v.volume;
+      $("percent").textContent = v.volume + "%";
+    }
+  } catch (e) {
+    note(e.message, true);
+  } finally {
+    busy = false;
+  }
+}
+function control(button, name, args) {
+  run(button, async () => {
+    await action(name, args);
+    setTimeout(refresh, 350);
+  });
+}
+document
+  .querySelectorAll("[data-action]")
+  .forEach(
+    (b) =>
+      (b.onclick = () =>
+        control(b, "control_player", { action: b.dataset.action })),
+  );
+$("wave").onclick = () => control($("wave"), "play_my_wave", {});
+$("radio").onclick = () =>
+  control($("radio"), "play_radio", { query: "", favorites: false });
+form("tune", async () => {
+  await action("play_radio", { query: val("station"), favorites: false });
+  refresh();
+});
+$("vol").oninput = () => {
+  editing = true;
+  $("percent").textContent = val("vol") + "%";
+};
+$("vol").onchange = async () => {
+  try {
+    await action("set_volume", { percent: Number(val("vol")) });
+  } catch (e) {
+    note(e.message, true);
+  } finally {
+    editing = false;
+    refresh();
+  }
+};
+let currentOutput = { mode: "local", address: "" };
+let outputDirty = false, outputBusy = false, outputRevision = 0;
+function outputChoice() {
+  const address = val("receiver");
+  return { address, mode: address ? val("outputMode") : "local" };
+}
+function updateOutput() {
+  const { mode, address } = outputChoice();
+  outputDirty = address !== currentOutput.address || mode !== currentOutput.mode;
+  $("outputModes").hidden = !address;
+  $("outputHint").textContent = {
+    local: $("receiver").options.length === 1
+      ? "Чтобы добавить колонку или наушники, создайте пару во вкладке Bluetooth."
+      : "Весь звук на встроенном динамике.",
+    music: "Голос ассистента останется на Капсуле.",
+    all: "Музыка и голос ассистента будут звучать на выбранном устройстве.",
+    both: "Капсула и Bluetooth будут звучать одновременно. Возможна задержка.",
+  }[mode];
+  $("applyOutput").disabled = outputBusy || !outputDirty;
+}
+function showOutput(output, reset = false) {
+  currentOutput = output;
+  const { address, mode } = output;
+  const device = Array.from($("receiver").options).find((o) => o.value === address);
+  $("outputStatus").textContent = "Сейчас — " + (device?.textContent || address) +
+    { local: "", music: " · только музыка", all: " · весь звук", both: " + Капсула" }[mode];
+  if (reset || !outputDirty) {
+    $("receiver").value = device ? address : "";
+    $("outputMode").value = mode === "local" ? "music" : mode;
+  }
+  updateOutput();
+}
+async function loadOutputs() {
+  if (outputBusy) return;
+  const revision = ++outputRevision;
+  try {
+    const { devices, output } = await api("bluetooth", { command: "outputs" });
+    if (revision !== outputRevision || $("panel").hidden) return;
+    const select = $("receiver");
+    select.replaceChildren(new Option("Капсула", ""));
+    for (const d of devices) {
+      const duplicate = devices.some((v) => v !== d && v.name === d.name);
+      select.add(new Option(duplicate ? d.name + " · " + d.address : d.name, d.address));
+    }
+    showOutput(output, true);
+  } catch (e) {
+    if (revision === outputRevision) note(e.message, true);
+  }
+}
+$("openBluetooth").onclick = () => show("bluetooth");
+$("receiver").onchange = $("outputMode").onchange = updateOutput;
+$("applyOutput").onclick = async () => {
+  if (outputBusy || !outputDirty) return;
+  ++outputRevision;
+  outputBusy = true;
+  $("receiver").disabled = $("outputMode").disabled = $("applyOutput").disabled = true;
+  $("applyOutput").textContent = "Переключаем…";
+  try {
+    const output = await api("bluetooth", { command: "output", ...outputChoice() });
+    if (!$("panel").hidden) showOutput(output, true);
+  } catch (e) {
+    note(e.message, true);
+  } finally {
+    outputBusy = false;
+    ++outputRevision;
+    $("receiver").disabled = $("outputMode").disabled = false;
+    $("applyOutput").textContent = "Переключить";
+    updateOutput();
+  }
+};
+let btBusy = false;
+function renderBluetooth(state) {
+  const { enabled, discoverable, devices, name } = state;
+  $("btPower").textContent = enabled ? "Выключить" : "Включить";
+  $("btPower").onclick = () => bluetooth("power", { enabled: !enabled });
+  $("btPower").disabled = false;
+  $("btScan").disabled = !enabled;
+  $("btVisible").hidden = !enabled || discoverable;
+  $("btDiscovery").hidden = !enabled;
+  $("btState").textContent = !enabled
+    ? "Bluetooth выключен"
+    : discoverable
+      ? "Колонка видна для сопряжения под именем «" + name + "»"
+      : "Bluetooth включён. Колонка скрыта для новых устройств.";
+  const saved = $("btSaved"), nearby = $("btNearby");
+  saved.replaceChildren();
+  nearby.replaceChildren();
+  for (const device of devices) {
+    const { name, address, paired, connected } = device;
+    if (!paired && !enabled) continue;
+    const item = elem("div", "");
+    item.className = "item";
+    const status = connected ? "Подключено" : paired ? "Не подключено" : "Без пары";
+    item.append(elem("strong", name), elem("p", address + " · " + status));
+    function button(label, command) {
+      const b = elem("button", label);
+      b.onclick = () => {
+        if (command === "remove" &&
+          !confirm("Удалить пару с «" + name + "» (" + address + ")?")) return;
+        bluetooth(command, { address });
+      };
+      item.append(b);
+    }
+    if (paired) {
+      if (enabled) {
+        if (connected) button("Отключить", "disconnect");
+        else button("Подключить", "link");
+      }
+      button("Удалить", "remove");
+    } else button("Создать пару", "pair");
+    (paired ? saved : nearby).append(item);
+  }
+  if (!saved.children.length) saved.append(elem("p", "Сохранённых устройств нет"));
+  if (!nearby.children.length) nearby.append(elem("p", "Новых устройств нет"));
+}
+async function bluetooth(command, args = {}) {
+  if (btBusy) return;
+  btBusy = true;
+  const buttons = $("bluetooth").querySelectorAll("button:not(:disabled)");
+  buttons.forEach((b) => (b.disabled = true));
+  $("btState").textContent = {
+    discover: "Ищем устройства поблизости… Около 7 секунд.",
+    pair: "Создаём пару… Подтвердите запрос на другом устройстве.",
+    status: "Обновляем список…",
+  }[command] || "Выполняем команду…";
+  try {
+    const state = await api("bluetooth", { command, ...args });
+    if ($("panel").hidden) return;
+    renderBluetooth(state);
+    if (command === "pair") note("Пара создана");
+    if (command === "remove") note("Пара удалена");
+  } catch (e) {
+    buttons.forEach((b) => (b.disabled = false));
+    $("btState").textContent = e.message;
+    note(e.message, true);
+  } finally {
+    $("btRefresh").disabled = false;
+    $("btVisible").disabled = false;
+    btBusy = false;
+  }
+}
+$("btRefresh").onclick = () => bluetooth("status");
+$("btScan").onclick = () => bluetooth("discover");
+$("btVisible").onclick = () => bluetooth("power", { enabled: true });
+function variants(text) {
+  return text.split(/[,\n]/).map((v) => v.trim()).filter(Boolean);
+}
+function addDevice(device) {
+  const card = $("deviceTemplate").content.firstElementChild.cloneNode(true);
+  const list = card.querySelector(".actions");
+  function addAction(item) {
+    const row = $("actionTemplate").content.firstElementChild.cloneNode(true);
+    row.dataset.id = item?.id ?? crypto.randomUUID();
+    row.querySelector(".actionName").value = item?.name ?? "";
+    row.querySelector(".variants").value = item?.phrases.join(", ") ?? "";
+    row.querySelector(".url").value = item?.url ?? "";
+    const method = row.querySelector(".method"), body = row.querySelector(".body");
+    body.value = item?.body ?? "";
+    method.value = item?.method ?? "GET";
+    method.onchange = () => (body.parentElement.hidden = method.value === "GET");
+    method.onchange();
+    row.querySelector(".remove").onclick = () => {
+      if (list.children.length === 1) return note("Оставьте хотя бы одно действие", true);
+      row.remove();
+    };
+    list.append(row);
+    if (!item) row.querySelector(".actionName").focus();
+  }
+  card.querySelector(".deviceName").value = device?.name ?? "";
+  card.querySelector(".kind").value = device?.type ?? "";
+  card.querySelector(".remove").onclick = () => card.remove();
+  card.querySelector(".addAction").onclick = () => addAction();
+  $("deviceList").append(card);
+  if (device) device.actions.forEach(addAction);
+  else {
+    addAction();
+    card.querySelector(".deviceName").focus();
+  }
+}
+$("addDevice").onclick = () => addDevice();
+form("deviceForm", async () => {
+  const devices = Array.from($("deviceList").children, (card) => ({
+    name: card.querySelector(".deviceName").value.trim(),
+    type: card.querySelector(".kind").value.trim(),
+    actions: Array.from(card.querySelectorAll(".deviceAction"), (row) => {
+      const field = (key) => row.querySelector("." + key).value.trim();
+      const method = field("method");
+      return {
+        id: row.dataset.id,
+        name: field("actionName"),
+        phrases: variants(field("variants")),
+        method,
+        url: field("url"),
+        body: method === "GET" ? "" : field("body"),
+      };
+    }),
+  }));
+  await api("devices", { devices });
+  note("Устройства сохранены");
+});
+form("profile", async () => {
+  const phrases = {};
+  for (const key in labels)
+    phrases[key] = variants(val("cmd_" + key));
+  await api("profile", { name: val("name"), voice: val("voice"), phrases });
+  $("brand").textContent = val("name");
+  note("Настройки ассистента сохранены");
+});
+form("gpt", async () => {
+  await api("key", { key: val("key") });
+  $("key").value = "";
+  $("hasKey").textContent = "Ключ задан";
+  note("Ключ сохранён");
+});
+$("clear").onchange = () => {
+  $("password").disabled = $("clear").checked;
+  if ($("clear").checked) $("password").value = "";
+};
+form("proxy", async () => {
+  await api("proxy", {
+    address: val("address"),
+    login: val("login"),
+    password: $("password").value,
+    clear: $("clear").checked,
+  });
+  $("password").value = "";
+  $("password").placeholder = (await api("status")).password
+    ? "Пароль задан"
+    : "Без пароля";
+  note("Прокси сохранён");
+});
+form("list", async () => {
+  await api("radio", { radio: $("sources").value });
+  note("Каталог обновлён");
+});
+form("syslog", async () => {
+  await api("log", { enabled: $("logging").checked, address: val("log") });
+  note("Настройки журналов сохранены");
+});
+function paired() {
+  flow++;
+  $("authbox").hidden = true;
+  $("hasMusic").textContent = "Токен задан";
+  note("Токен Яндекс Музыки сохранён");
+}
+form("music", async () => {
+  await api("music", { token: val("token") });
+  $("token").value = "";
+  paired();
+});
+click("pair", async () => {
+  const id = ++flow;
+  $("authbox").hidden = true;
+  try {
+    let v = await api("yandex");
+    $("paircode").textContent = v.code;
+    $("authbox").hidden = false;
+    while (v.delay) {
+      await new Promise((r) => setTimeout(r, v.delay * 1000));
+      if (id !== flow) return;
+      v = await api("poll");
+    }
+    if (v.ok) paired();
+  } finally {
+    if (id === flow) $("authbox").hidden = true;
+  }
+});
+async function memory() {
+  const v = await action("memory");
+  if ($("panel").hidden) return;
+  for (const kind of ["facts", "notes"]) {
+    const box = $(kind),
+      facts = kind === "facts",
+      items = Object.entries(v[kind] || {});
+    box.replaceChildren(
+      elem(
+        "h2",
+        (facts ? "Факты" : "Заметки") +
+          " · " +
+          items.length +
+          " / " +
+          (facts ? 32 : 24),
+      ),
+    );
+    if (!items.length)
+      box.append(
+        elem("p", v[kind] ? "Записей пока нет" : "Хранилище недоступно"),
+      );
+    for (const [k, x] of items) {
+      const text = facts ? x : x.text,
+        entry = elem("div", ""),
+        edit = elem("button", "Изменить"),
+        del = elem("button", "Удалить");
+      entry.className = "item";
+      entry.append(
+        elem("small", facts ? k : k + " · " + x.updated),
+        elem("p", text),
+        edit,
+        del,
+      );
+      box.append(entry);
+      edit.onclick = () => {
+        $("slot").value = k;
+        $("content").value = text;
+        $("kind").value = kind;
+        $("formtitle").textContent = "Изменить запись";
+        $("content").focus();
+      };
+      del.onclick = () => {
+        if (confirm("Удалить запись «" + k + "»?"))
+          run(del, async () => {
+            await action(facts ? "forget" : "delete_note", { key: k });
+            $("record").reset();
+            await memory();
+          });
+      };
+    }
+  }
+}
+click("refresh", memory);
+$("record").onreset = () => ($("formtitle").textContent = "Новая запись");
+form("record", async () => {
+  const key = val("slot"),
+    text = val("content"),
+    facts = val("kind") === "facts";
+  await action(
+    facts ? "remember" : "save_note",
+    facts ? { key, fact: text } : { key, text },
+  );
+  $("record").reset();
+  await memory();
+  note("Запись сохранена");
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refresh();
+});
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) location.reload();
+});
+load().catch((e) => {
+  if (!e.message.startsWith("Войдите")) note(e.message, true);
+});

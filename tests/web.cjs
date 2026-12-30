@@ -1,0 +1,183 @@
+const { chromium } = require("playwright"),
+  assert = require("assert");
+(async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const p = await browser.newPage({ viewport: { width: 360, height: 800 } });
+    p.setDefaultTimeout(3500);
+    let output = { mode: "local", address: "" };
+    const receivers = ["00:11:22:33:44:55", "11:22:33:44:55:66"].map(
+      address => ({ name: "Колонка", address, paired: true }),
+    );
+    const bt = {
+      enabled: true, name: "Капсула", discoverable: true,
+      devices: [{name: "Телефон", address: "AA:BB:CC:DD:EE:FF", paired: true, connected: true}],
+    };
+    let calls = [],
+      errors = [];
+    p.on("pageerror", (e) => errors.push(e.message));
+    await p.route("**/*", (route) => {
+      let request = route.request(),
+        path = new URL(request.url()).pathname;
+      if (!path.startsWith("/api/"))
+        return route.fulfill({
+          path: "agent/src/web/" + (path == "/" ? "index.html" : path.slice(1)),
+        });
+      let data = request.postDataJSON();
+      calls.push([path, data]);
+      if (path === "/api/status" && !calls.some((x) => x[0] === "/api/login"))
+        return route.fulfill({ status: 403, json: {} });
+      let v = { ok: true };
+      if (path === "/api/status")
+        v = {
+          profile: {
+            name: "Железяка",
+            voice: "luciernaga",
+            devices: [{ name: "Свет", type: "Освещение", actions: [
+              {id:"light_on",name:"Включить",phrases:["включи свет"],method:"GET",url:"http://lamp/on"}
+            ] }],
+            phrases: { wake: ["маруся"], end: ["отбой"] },
+          },
+          log: "192.168.0.1:514",
+          logging: true,
+          address: "proxy.example:80",
+          login: "alice",
+          password: true,
+          key: true,
+          music: true,
+          radio: "https://example.org/radio.m3u",
+        };
+      if (path === "/api/bluetooth") {
+        const target = bt.devices.find((item) => item.address === data.address);
+        if (data.command === "discover")
+          bt.devices.push({name: "Кухня", address: "00:11:22:33:44:55", paired: false, connected: false});
+        if (data.command === "pair") target.paired = true;
+        if (data.command === "remove") bt.devices = bt.devices.filter((item) => item !== target);
+        if (data.command === "link") target.connected = true;
+        if (data.command === "disconnect") target.connected = false;
+        if (data.command === "power") bt.enabled = data.enabled;
+        v = bt;
+        if (data.command === "outputs") v = { devices: receivers, output };
+        if (data.command === "output") {
+          output = { mode: data.mode, address: data.address };
+          v = output;
+        }
+      }
+      if (data.name === "state")
+        v = {
+          status: "playing",
+          title: "Проверка",
+          source: "bluetooth",
+          output,
+          volume: 35,
+        };
+      if (data.name === "memory")
+        v = {
+          facts: { city: "Тест" },
+          notes: { trip: { text: "Тест записи", updated: "2026-12-30" } },
+        };
+      if (path === "/api/yandex") v = { code: "123ABC", delay: 1 };
+      return route.fulfill({ json: v });
+    });
+    const click = (sel) => p.locator(sel).click();
+    await p.goto("https://capsula.example/");
+    await click("#code");
+    await p.fill("#pin", "1234");
+    await click("#auth button");
+    await p.waitForSelector("#sound.active");
+    await click("#toggle");
+    await p.waitForSelector("#receiver option:nth-child(3)", {state: "attached"});
+    assert((await p.locator("#receiver option").last().textContent()).includes(receivers[1].address));
+    await p.selectOption("#receiver", receivers[1].address);
+    for (const mode of ["music", "both", "all", "local"]) {
+      if (mode === "local") await p.selectOption("#receiver", "");
+      else await p.selectOption("#outputMode", mode);
+      await click("#applyOutput");
+      await p.waitForSelector("#applyOutput:disabled:text('Переключить')");
+      assert.deepEqual(output, {mode, address: mode === "local" ? "" : receivers[1].address});
+    }
+    assert(await p.isHidden("#outputMode"));
+    assert((await p.textContent("#outputStatus")).includes("Капсула"));
+    for (const id of ["sound", "memory", "assistant", "devices", "bluetooth", "stations", "network"]) {
+      await click("[data-page=" + id + "]");
+      await p.waitForTimeout(100);
+      assert(
+        await p.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+        id + " overflow",
+      );
+      if (id === "memory") {
+        await click(".item button >> nth=0");
+        assert.equal(await p.inputValue("#content"), "Тест");
+      }
+      if (id === "bluetooth") {
+        await click("#btSaved button:text('Отключить')");
+        await click("#btSaved button:text('Подключить')");
+        await click("#btScan");
+        await click("#btNearby button:text('Создать пару')");
+        await p.waitForSelector("#btSaved strong:text('Кухня')");
+        assert(bt.devices[1].paired);
+        const remove = "#btSaved .item:has-text('Кухня') button:text('Удалить')";
+        p.once("dialog", dialog => dialog.dismiss());
+        await click(remove);
+        assert.equal(bt.devices.length, 2);
+        p.once("dialog", dialog => dialog.accept());
+        await click(remove);
+        await p.waitForSelector("#btSaved strong:text('Кухня')", {state: "detached"});
+        assert.equal(bt.devices.length, 1);
+        await click("#btPower");
+        await p.waitForSelector("#btPower:text('Включить')");
+        assert(await p.isDisabled("#btScan"));
+        await click("#btPower");
+        await p.waitForSelector("#btPower:text('Выключить')");
+        assert(bt.enabled);
+      }
+      if (id === "devices") {
+        assert.equal(await p.inputValue(".deviceName"), "Свет");
+        await click(".addAction");
+        await click(".deviceAction:last-child .remove");
+        await click("#addDevice");
+        const card = p.locator(".device").last();
+        await card.locator(".deviceName").fill("Кухня");
+        await card.locator(".kind").fill("Вентилятор");
+        await card.locator(".actionName").fill("Запуск");
+        await card.locator(".variants").fill("включи обдув, запусти вентилятор");
+        await card.locator(".method").selectOption("POST");
+        await card.locator(".url").fill("http://fan/start");
+        await card.locator(".body").fill('{"speed":2}');
+        await click("#deviceForm .primary");
+        await p.waitForSelector("#toast:text('Устройства сохранены')");
+        const devices = calls.find(([path]) => path === "/api/devices")[1].devices;
+        assert.equal(devices[0].actions[0].id, "light_on");
+        const item = devices[1].actions[0];
+        assert(item.id);
+        assert.equal(item.method, "POST");
+        assert.equal(item.body, '{"speed":2}');
+        assert.deepEqual(item.phrases, ["включи обдув", "запусти вентилятор"]);
+        await card.locator(".remove").first().click();
+        assert.equal(await p.locator(".device").count(), 1);
+      }
+      if (id === "assistant") await click("#profile button");
+    }
+    assert.equal(await p.inputValue("#password"), "");
+    assert.equal(await p.inputValue("#login"), "alice");
+    await click("#pair");
+    await p.waitForSelector("#paircode");
+    await p.waitForTimeout(1200);
+    assert(calls.some((x) => x[1].args?.action === "pause"));
+    assert(calls.some((x) => x[0] === "/api/poll"));
+    assert(calls.some((x) => x[0] === "/api/profile"));
+    await click("#out");
+    await p.waitForSelector("#lock");
+    assert.deepEqual(errors, []);
+    console.log(
+      "mobile login, player, profile, devices, Bluetooth, memory, network, OAuth, logout OK",
+    );
+  } finally {
+    await browser.close();
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

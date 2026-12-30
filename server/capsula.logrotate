@@ -1,0 +1,14 @@
+/var/log/capsula/agent.log /var/log/capsula/player.log /var/log/capsula/ui.log {
+    daily
+    rotate 7
+    maxsize 10M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    sharedscripts
+    create 0600 syslog syslog
+    postrotate
+        /usr/lib/rsyslog/rsyslog-rotate
+    endscript
+}

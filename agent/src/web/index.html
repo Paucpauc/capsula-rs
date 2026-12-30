@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="ru">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>Капсула Мини</title>
+  <link rel="stylesheet" href="/app.css" />
+  <script defer src="/app.js"></script>
+  <header>
+    <div class="mark"></div>
+    <strong id="brand">Капсула Мини</strong
+    ><button id="out" hidden>Выйти</button>
+  </header>
+  <main id="lock">
+    <div class="disc"></div>
+    <h1>Вход по коду</h1>
+    <p>Запросите четыре цифры на дисплее колонки. Код действует одну минуту.</p>
+    <form id="auth" hidden>
+      <input
+        id="pin"
+        inputmode="numeric"
+        pattern="[0-9]{4}"
+        required
+        maxlength="4"
+        placeholder="0000"
+        aria-label="Код на колонке"
+        autocomplete="one-time-code"
+      /><button>Войти</button>
+    </form>
+    <button id="code" class="primary">Показать код на колонке</button>
+  </main>
+  <main id="panel" hidden>
+    <nav>
+      <button data-page="sound">Плеер</button
+      ><button data-page="assistant">Ассистент</button
+      ><button data-page="devices">Устройства</button
+      ><button data-page="bluetooth">Bluetooth</button
+      ><button data-page="memory">Память</button
+      ><button data-page="stations">Радио</button
+      ><button data-page="network">Подключения</button>
+    </nav>
+    <section id="sound">
+      <div class="card player">
+        <div class="row">
+          <span id="source">Плеер</span><small id="playstate"></small>
+        </div>
+        <div class="disc"></div>
+        <h1 id="title">Загрузка…</h1>
+        <p id="artist"></p>
+        <div class="controls">
+          <button data-action="previous" aria-label="Назад">
+            <svg viewBox="0 0 24 24">
+              <path d="M5 4h3v16H5zm14 0v16L8 12z" />
+            </svg>
+          </button>
+          <button
+            class="primary"
+            id="toggle"
+            data-action="resume"
+            aria-label="Продолжить"
+          >
+            <svg viewBox="0 0 24 24"><path id="icon" d="M6 3v18l15-9z" /></svg>
+          </button>
+          <button data-action="next" aria-label="Дальше">
+            <svg viewBox="0 0 24 24">
+              <path d="M16 4h3v16h-3zM5 4l11 8-11 8z" />
+            </svg>
+          </button>
+          <button data-action="stop" aria-label="Стоп">
+            <svg viewBox="0 0 24 24"><path d="M5 5h14v14H5z" /></svg>
+          </button>
+        </div>
+        <label class="row"
+          >Звук<input id="vol" type="range" min="0" max="100" step="5" /><output
+            id="percent"
+          ></output
+        ></label>
+      </div>
+      <div class="card" id="audioOutput">
+        <div class="row">
+          <h2>Аудиовыход</h2>
+          <button id="openBluetooth">Bluetooth</button>
+        </div>
+        <p id="outputStatus" role="status">Проверяем аудиовыход…</p>
+        <label>Устройство
+          <select id="receiver">
+            <option value="">Капсула</option>
+          </select>
+        </label>
+        <label id="outputModes" hidden>Что воспроизводить
+          <select id="outputMode">
+            <option value="music">Только музыку на Bluetooth</option>
+            <option value="all">Весь звук на Bluetooth</option>
+            <option value="both">На обоих устройствах</option>
+          </select>
+        </label>
+        <p id="outputHint"></p>
+        <button class="primary" id="applyOutput" disabled>Переключить</button>
+      </div>
+      <div class="row equal">
+        <button id="wave">Моя волна</button><button id="radio">Радио</button>
+      </div>
+      <form id="tune" class="card">
+        <label
+          >Включить станцию<input
+            id="station"
+            placeholder="Название радиостанции"
+            required /></label
+        ><button>Включить</button>
+      </form>
+    </section>
+    <section id="assistant" hidden>
+      <form id="profile" class="card">
+        <h2>Имя и голос</h2>
+        <label>Имя колонки<input required id="name" maxlength="32" /></label>
+        <label
+          >Голос GPT Live<input
+            list="voices"
+            id="voice"
+            required
+            pattern="[a-zA-Z0-9_\-]{1,64}"
+        /></label>
+        <datalist id="voices">
+          <option value="luciernaga"></option>
+          <option value="destello"></option>
+        </datalist>
+        <p>
+          Укажите идентификатор голоса. По умолчанию — luciernaga. Новые
+          настройки применятся в следующем диалоге.
+        </p>
+        <h2>Короткие команды</h2>
+        <p>
+          Разделяйте варианты запятыми. Каждая фраза может содержать до трёх
+          слов, отбой — одно. Добавьте имя в список активации, чтобы колонка на
+          него откликалась.
+        </p>
+        <div id="phrases"></div>
+        <button class="primary">Сохранить настройки</button>
+      </form>
+    </section>
+    <section id="devices" hidden>
+      <h2>Устройства</h2>
+      <p>Укажите имя и тип, чтобы ассистент понял, чем управлять. Каждому
+        действию назначьте HTTP-запрос. Короткие фразы работают без обращения
+        к ассистенту. Разделяйте их запятыми, до трёх слов в каждой.</p>
+      <form id="deviceForm">
+        <div id="deviceList"></div>
+        <div class="row deviceButtons">
+          <button type="button" id="addDevice">+ Устройство</button>
+          <button type="submit" class="primary">Сохранить</button>
+        </div>
+      </form>
+      <template id="deviceTemplate">
+        <div class="card device">
+          <div class="row">
+            <h2>Устройство</h2>
+            <button type="button" class="remove">Удалить</button>
+          </div>
+          <div class="deviceFields">
+            <label>Имя<input class="deviceName" placeholder="Торшер в спальне" required maxlength="48" /></label>
+            <label>Тип<input class="kind" placeholder="Освещение" required maxlength="48" /></label>
+          </div>
+          <div class="actions"></div>
+          <button type="button" class="addAction">+ Действие</button>
+        </div>
+      </template>
+      <template id="actionTemplate">
+        <div class="deviceAction">
+          <div class="row">
+            <strong>Действие</strong>
+            <button type="button" class="remove">Удалить действие</button>
+          </div>
+          <label>Название<input class="actionName" placeholder="Включить" maxlength="48" required /></label>
+          <label>Фразы<textarea class="variants" rows="2" placeholder="включи торшер, зажги торшер"></textarea></label>
+          <div class="requestFields">
+            <label>Метод<select class="method">
+              <option>GET</option><option>POST</option><option>PUT</option>
+              <option>PATCH</option><option>DELETE</option>
+            </select></label>
+            <label>URL запроса<input type="url" class="url" placeholder="http://192.168.1.10/on" required maxlength="2048" /></label>
+          </div>
+          <label hidden>Тело запроса (JSON)<textarea class="body" rows="3" placeholder='{"enabled":true}'></textarea></label>
+        </div>
+      </template>
+    </section>
+    <section id="bluetooth" hidden>
+      <div class="card">
+        <div class="row">
+          <h2>Bluetooth</h2>
+          <button id="btPower" disabled>Загрузка…</button>
+        </div>
+        <p id="btState" role="status"></p>
+        <div class="row">
+          <button id="btScan" class="primary" disabled>Найти устройства</button>
+          <button id="btRefresh">Обновить</button>
+        </div>
+        <button id="btVisible" hidden>Сделать колонку видимой</button>
+      </div>
+      <div class="card">
+        <h2>Сопряжённые устройства</h2>
+        <div id="btSaved"></div>
+      </div>
+      <div class="card" id="btDiscovery" hidden>
+        <h2>Найденные устройства</h2>
+        <p>Включите режим сопряжения на устройстве и запустите поиск.
+          Поддерживается сопряжение без ввода PIN на колонке.</p>
+        <div id="btNearby"></div>
+      </div>
+    </section>
+    <section id="memory" hidden>
+      <div class="row">
+        <h2>Память</h2>
+        <button id="refresh">Обновить</button>
+      </div>
+      <div id="facts" class="card"></div>
+      <div id="notes" class="card"></div>
+      <form id="record" class="card">
+        <h2 id="formtitle">Новая запись</h2>
+        <label
+          >Тип<select id="kind">
+            <option value="notes">Заметка</option>
+            <option value="facts">Факт</option>
+          </select></label
+        >
+        <label
+          >Ключ<input
+            id="slot"
+            pattern="[a-z0-9_]{1,32}"
+            placeholder="summer_plans"
+            required
+        /></label>
+        <p>
+          Строчные латинские буквы, цифры и подчёркивание. Существующий ключ
+          обновит запись.
+        </p>
+        <label
+          >Содержание<textarea
+            id="content"
+            maxlength="128"
+            required
+            rows="3"
+          ></textarea>
+        </label>
+        <div class="row">
+          <button class="primary">Сохранить</button
+          ><button type="reset">Очистить</button>
+        </div>
+      </form>
+    </section>
+    <section id="stations" hidden>
+      <form id="list" class="card">
+        <h2>Источники радио</h2>
+        <p>
+          По одной ссылке на M3U в строке, до 12 плейлистов. Для отдельной
+          станции укажите название и прямой поток, разделив их символом | с
+          пробелами.
+        </p>
+        <textarea
+          id="sources"
+          rows="14"
+          spellcheck="false"
+          placeholder="Название | https://example.org/stream"
+        ></textarea>
+        <p>Строки с # — комментарии. Текущий эфир продолжится.</p>
+        <button class="primary">Сохранить список</button>
+      </form>
+    </section>
+    <section id="network" hidden>
+      <form id="gpt" autocomplete="off" class="card">
+        <div class="row">
+          <h2>OpenAI</h2>
+          <small id="hasKey"></small>
+        </div>
+        <label
+          >Новый ключ API<input
+            type="password"
+            id="key"
+            autocomplete="new-password"
+            required /></label
+        ><button>Заменить ключ</button>
+      </form>
+      <form id="proxy" autocomplete="off" class="card">
+        <h2>HTTP-прокси</h2>
+        <label
+          >Адрес и порт<input
+            id="address"
+            placeholder="192.168.1.10:3128"
+            required
+        /></label>
+        <label>Логин<input id="login" spellcheck="false" /></label>
+        <label
+          >Новый пароль<input
+            type="password"
+            id="password"
+            autocomplete="new-password"
+        /></label>
+        <label class="check"
+          ><input id="clear" type="checkbox" /> Без пароля</label
+        >
+        <p>
+          Чтобы сохранить пароль, оставьте поле пустым. При смене адреса или
+          логина введите пароль заново.
+        </p>
+        <button>Сохранить прокси</button>
+      </form>
+      <div class="card">
+        <div class="row">
+          <h2>Яндекс Музыка</h2>
+          <small id="hasMusic"></small>
+        </div>
+        <button id="pair" class="primary">Войти через Яндекс</button>
+        <div id="authbox" hidden>
+          <p>
+            Введите этот код у Яндекса и разрешите только чтение музыки. Затем
+            вернитесь сюда.
+          </p>
+          <strong id="paircode"></strong
+          ><a
+            target="_blank"
+            rel="noreferrer"
+            href="https://oauth.yandex.ru/device"
+            >Подтвердить вход ↗</a
+          >
+          <p id="wait">Ожидаем подтверждение…</p>
+        </div>
+        <details>
+          <summary>Ввести токен вручную</summary>
+          <form id="music" autocomplete="off">
+            <label
+              >Новый токен<input
+                id="token"
+                type="password"
+                autocomplete="new-password"
+                required /></label
+            ><button>Заменить токен</button>
+          </form>
+        </details>
+      </div>
+      <form id="syslog" class="card">
+        <h2>rsyslog</h2>
+        <label class="check"
+          ><input id="logging" type="checkbox" /> Отправлять журналы по
+          UDP</label
+        >
+        <label>IPv4 и порт<input id="log" required /></label>
+        <p>
+          Журналы могут содержать расшифровки речи. Используйте доверенный
+          сервер в своей сети. UDP передаёт данные открытым текстом.
+        </p>
+        <button>Сохранить</button>
+      </form>
+    </section>
+  </main>
+  <div hidden id="toast" role="status"></div>
+</html>
