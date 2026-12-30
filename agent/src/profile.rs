@@ -35,6 +35,20 @@ pub fn fold(s: &str) -> String {
     s.to_lowercase().replace('ё', "е").replace(['-', '‑'], "")
 }
 impl Profile {
+    pub fn commands(&self) -> String {
+        let mut list: std::collections::BTreeSet<&str> = self
+            .phrases
+            .iter()
+            .filter(|(key, _)| key.as_str() != "end") // handled by Live
+            .flat_map(|(_, phrases)| phrases)
+            .chain(self.actions().flat_map(|a| &a.phrases))
+            .map(String::as_str)
+            .collect();
+        if self.has("wake", "железяка") {
+            list.insert("железка");
+        }
+        list.into_iter().collect::<Vec<_>>().join("\n")
+    }
     pub fn actions(&self) -> impl Iterator<Item = &devices::Action> {
         self.devices.iter().flat_map(|d| &d.actions)
     }
@@ -179,4 +193,21 @@ fn saved_devices_keep_unique_phrases() {
     assert_eq!(json!(p.devices), saved["devices"]);
     p.devices[0].actions[0].phrases.push("Пауза".into());
     assert!(p.validate().is_none());
+}
+
+#[test]
+fn hints_follow_profile_without_device_settings() {
+    let mut p = Profile::default();
+    assert!(p.commands().lines().any(|s| s == "железка"));
+    p.phrases.insert("wake".into(), vec!["эй колонка".into()]);
+    p.devices.push(devices::test_device());
+    let hints = p.commands();
+    for phrase in [
+        "эй колонка",
+        "пауза",
+        p.devices[0].actions[0].phrases[0].as_str(),
+    ] {
+        assert!(hints.lines().any(|s| s == phrase));
+    }
+    assert!(!hints.contains("железка") && !hints.contains("отбой") && !hints.contains("://"));
 }

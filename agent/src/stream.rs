@@ -12,11 +12,17 @@ struct Event {
     #[serde(rename = "type")]
     kind: String,
     tail: Option<Vec<Word>>,
+    end_ms: Option<u64>,
+    p: Option<f32>,
+    power_nano: Option<u64>,
+    clipped: Option<u32>,
+    scores: Option<Vec<Option<f32>>>,
 }
 
 #[derive(Default)]
 pub struct Session {
     pub detector: Detector,
+    transcript: crate::diagnostics::Transcript,
     rate: crate::diagnostics::Rate,
     line: Vec<u8>,
     pending: Vec<u8>,
@@ -36,9 +42,21 @@ impl Session {
             let events: Vec<Event> = serde_json::from_slice(&self.line).map_err(|_| ())?;
             self.line.clear();
             for e in events {
-                if e.kind == "partial" {
-                    let words = e.tail.ok_or(())?;
-                    crate::diagnostics::transcript(&self.detector.words, &words);
+                if e.kind == "vad" {
+                    self.detector.voice.push(crate::detect::Block {
+                        end: e.end_ms.ok_or(())?,
+                        p: e.p.ok_or(())?,
+                        power: e.power_nano.map(|v| v as f64 * 1e-9),
+                        clipped: e.clipped,
+                    });
+                } else if e.kind == "partial" {
+                    let mut words = e.tail.ok_or(())?;
+                    if let Some(scores) = e.scores.filter(|s| s.len() == words.len()) {
+                        for (word, score) in words.iter_mut().zip(scores) {
+                            word.score = score;
+                        }
+                    }
+                    self.transcript.observe(&self.detector.voice, &words);
                     self.detector.update(words, self.frames);
                     changed = true
                 }
@@ -50,7 +68,6 @@ impl Session {
         self.frames.saturating_sub(self.pending.len() as u64 / 2)
     }
     pub fn step(&mut self, mut conn: &UnixStream, pcm: &[u8]) -> io::Result<Option<Action>> {
-        self.detector.audio(pcm);
         self.frames += pcm.len() as u64 / 2;
         let mut data = [0; 16384];
         match conn.read(&mut data) {
@@ -82,7 +99,8 @@ impl Session {
                 ) => {}
             Err(e) => return Err(e),
         }
-        self.rate.observe(self.sent(), self.pending.len());
+        self.rate
+            .observe(self.sent(), self.pending.len(), &self.detector.voice);
         Ok(self.detector.poll(self.frames))
     }
 }
@@ -135,6 +153,52 @@ mod commands {
             .collect::<Vec<_>>();
         format!("{}\n", json!([{"type":"partial","tail":words}]))
     }
+    fn scored(text: &str, score: f32) -> String {
+        format!(
+            "{}\n",
+            json!([{"type":"partial","tail":[{"text":text,"start":0.512,"end":0.832}],"scores":[score]}])
+        )
+    }
+    fn speech(p: f32) -> Session {
+        let mut s = Session {
+            frames: 24000,
+            ..Default::default()
+        };
+        for t in (32..=1472).step_by(32) {
+            s.detector
+                .vad(t, if (544..=832).contains(&t) { p } else { 0.0 });
+        }
+        s
+    }
+
+    #[test]
+    fn quality_gate() {
+        for (text, asr, vad, expected) in [
+            ("Маруся", 0.55, 0.50, Some(Wake)),
+            ("Маруся", 0.549, 0.99, None),
+            ("Маруся", 0.99, 0.499, None),
+            ("Паузу", 0.642, 0.652, Some(Pause)),
+            ("Пауза", 0.577, 0.004, None),
+            ("Пауза", 0.486, 0.98, None),
+        ] {
+            let mut s = speech(vad);
+            s.receive(scored(text, asr).as_bytes()).unwrap();
+            assert_eq!(s.detector.poll(30400), expected, "{text} {asr} {vad}");
+        }
+    }
+
+    #[test]
+    fn weak_correction_never_triggers_command() {
+        let mut s = speech(0.90);
+        s.receive(scored("пауза", 0.9).as_bytes()).unwrap();
+        s.receive(scored("пауза", 0.2).as_bytes()).unwrap();
+        assert_eq!(s.detector.poll(30400), None);
+        s.receive(scored("пауза", 0.9).as_bytes()).unwrap();
+        let more = json!([{"type":"partial","tail":[{"text":"пауза","start":0.512,"end":0.832},{"text":"затянулась","start":0.9,"end":1.2}],"scores":[0.9,0.1]}]);
+        s.receive(format!("{more}\n").as_bytes()).unwrap();
+        assert_eq!(s.detector.poll(30400), None);
+    }
+
     #[test]
     fn reference_commands() {
         for (action, phrases) in [
@@ -162,13 +226,16 @@ mod commands {
                 s.receive(&raw.as_bytes()[..7]).unwrap();
                 for i in 0..26 {
                     let frames = 18240 + i * 320;
-                    s.detector.audio(&vec![0; (frames - s.frames) as usize * 2]);
                     s.frames = frames;
                     s.receive(&raw.as_bytes()[if i == 0 { 7 } else { 0 }..])
                         .unwrap();
                     events.extend(s.detector.poll(s.frames));
                 }
-                assert_eq!(events, action.clone().into_iter().collect::<Vec<_>>(), "{phrase}");
+                assert_eq!(
+                    events,
+                    action.clone().into_iter().collect::<Vec<_>>(),
+                    "{phrase}"
+                );
             }
         }
     }
@@ -177,7 +244,6 @@ mod commands {
         for (start, expected) in [(0.94, None), (0.95, Some(Pause))] {
             let mut s = Session::default();
             s.frames = 24000;
-            s.detector.audio(&[0; 48000]);
             let tail =
                 json!([{"text":"это.","start":0.1,"end":0.5},{"text":"пауза","start":start}]);
             s.detector
@@ -186,11 +252,21 @@ mod commands {
         }
         // Untranscribed speech before the word must block activation even
         // if the decoder delivers the hypothesis after a long quiet tail.
-        for (level, expected) in [(10, None), (0, Some(Wake))] {
+        for (p, expected) in [(0.98, None), (0.02, Some(Wake))] {
             let mut s = Session::default();
             s.frames = 32000;
-            s.detector.audio(&[level; 16000]);
-            s.detector.audio(&[0; 48000]);
+            for end in (32..=2000).step_by(32) {
+                let p = if end <= 384 {
+                    p
+                } else if (512..=832).contains(&end) {
+                    0.9
+                } else {
+                    0.0
+                };
+                s.receive(format!(r#"[{{"type":"vad","end_ms":{end},"p":{p}}}]"#).as_bytes())
+                    .unwrap();
+                s.receive(b"\n").unwrap();
+            }
             s.receive(partial("Маруся").as_bytes()).unwrap();
             assert_eq!(s.detector.poll(s.frames), expected);
         }
@@ -211,10 +287,44 @@ mod commands {
                 frames: 16000,
                 ..Default::default()
             };
-            s.detector.audio(&[0; 32000]);
             s.receive(partial(phrase).as_bytes()).unwrap();
             assert_eq!(s.detector.poll(18560), expected, "{phrase}");
             assert_eq!(s.detector.poll(24000), None);
+        }
+    }
+    #[test]
+    fn standalone_command_waits_for_end_of_speech() {
+        for (burst, accepted) in [
+            (0..=0, true),
+            (1280..=1280, true),
+            (1280..=1312, true),
+            (1280..=1344, false),
+            (1056..=1408, false),
+        ] {
+            let mut s = Session {
+                frames: 16000,
+                ..Default::default()
+            };
+            for end in (32..=1024).step_by(32) {
+                s.detector.vad(
+                    end,
+                    if (544..=896).contains(&end) {
+                        0.99
+                    } else {
+                        0.01
+                    },
+                );
+            }
+            s.receive("[{\"type\":\"partial\",\"tail\":[{\"text\":\"пауза\",\"start\":0.5,\"end\":0.8}]}]\n".as_bytes()).unwrap();
+            assert_eq!(s.detector.poll(22400), None);
+            for end in (1056..=2048).step_by(32) {
+                s.detector
+                    .vad(end, if burst.contains(&end) { 0.99 } else { 0.01 });
+            }
+            assert_eq!(
+                s.detector.poll(32768),
+                if accepted { Some(Pause) } else { None }
+            );
         }
     }
     #[test]
@@ -225,10 +335,8 @@ mod commands {
                 frames: 12800,
                 ..Default::default()
             };
-            s.detector.audio(&[0; 25600]);
             s.receive(partial(old).as_bytes()).unwrap();
             s.frames += 320;
-            s.detector.audio(&[0; 640]);
             s.receive(partial(new).as_bytes()).unwrap();
             assert_eq!(s.detector.poll(24000), None)
         }

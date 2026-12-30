@@ -110,6 +110,23 @@
       </form>
     </section>
     <section id="assistant" hidden>
+      <div id="micCard" class="card">
+        <div class="row">
+          <h2>Микрофон колонки</h2>
+          <small>Speex · 16 кГц</small>
+        </div>
+        <p>Запишите до 10 секунд с входа TinyASR. Сначала помолчите, затем скажите пару слов. Запись остаётся только в этой вкладке.</p>
+        <canvas id="micWave" width="1200" height="144" aria-label="Уровень звука за 10 секунд"></canvas>
+        <div class="row micReadout">
+          <span id="micStatus" role="status">Готово к записи</span>
+          <span id="micLevel"></span>
+        </div>
+        <audio id="micAudio" controls hidden aria-label="Запись микрофона колонки"></audio>
+        <div class="row">
+          <button id="micRecord" class="primary">Записать 10 с</button>
+          <button id="micClear" hidden>Удалить</button>
+        </div>
+      </div>
       <form id="profile" class="card">
         <h2>Имя и голос</h2>
         <label>Имя колонки<input required id="name" maxlength="32" /></label>

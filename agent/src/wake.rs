@@ -68,7 +68,10 @@ impl Worker {
         } else {
             "/home/tinyasr/stream"
         });
-        cmd.current_dir(ROOT)
+        let hints = profile::current().commands();
+        println!("TinyASR command hints={}", hints.lines().count());
+        cmd.env("CAPSULA_COMMANDS", hints)
+            .current_dir(ROOT)
             .arg(&path)
             .env("MALLOC_ARENA_MAX", "1")
             .stdout(Stdio::null())
@@ -128,30 +131,20 @@ impl Worker {
             }
         }
         let code = self.session.step(self.conn.as_ref()?, pcm).ok()?;
+        web::preview_frame(pcm);
         Some(code)
     }
-    pub fn context(&self) -> (String, usize) {
-        let d = &self.session.detector;
-        let cutoff = self.session.frames as f64 / 16000. - 30.;
-        let text = d
-            .words
-            .iter()
-            .filter(|w| w.start >= cutoff && w.start < d.last_name)
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
+    pub fn wake_samples(&self) -> usize {
+        let start = self.session.detector.last_name;
         let samples = self
             .session
             .frames
-            .saturating_sub((d.last_name * 16000.).round() as u64);
-        (
-            text,
-            if d.last_name >= 0. && samples <= 32000 {
-                samples as usize
-            } else {
-                0
-            },
-        )
+            .saturating_sub((start * 16000.).round() as u64);
+        if start >= 0. && samples <= 32000 {
+            samples as usize
+        } else {
+            0
+        }
     }
 }
 impl Drop for Worker {

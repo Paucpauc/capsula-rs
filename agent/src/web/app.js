@@ -15,6 +15,7 @@ function note(text, bad = false) {
   toastTimer = setTimeout(() => ($("toast").hidden = true), bad ? 6500 : 2800);
 }
 function lock() {
+  clearMic();
   clearInterval(polling);
   flow++;
   $("panel").hidden = $("out").hidden = true;
@@ -138,6 +139,7 @@ click("out", async () => {
   lock();
 });
 function show(id) {
+  if (id !== "assistant") stopMic();
   page = id;
   document.querySelectorAll("section").forEach((s) => (s.hidden = s.id !== id));
   document
@@ -580,3 +582,145 @@ window.addEventListener("pageshow", (e) => {
 load().catch((e) => {
   if (!e.message.startsWith("Войдите")) note(e.message, true);
 });
+
+// Speex PCM comes from the speaker. No access to the browser microphone.
+let micRequest = null,
+  micURL = null;
+function stopMic() {
+  micRequest?.abort();
+  $("micAudio").pause();
+}
+function clearMic() {
+  stopMic();
+  micRequest = null;
+  if (micURL) {
+    URL.revokeObjectURL(micURL);
+    micURL = null;
+  }
+  const audio = $("micAudio");
+  audio.removeAttribute("src");
+  audio.load();
+  audio.hidden = $("micClear").hidden = true;
+  $("micRecord").classList.remove("recording");
+  $("micRecord").textContent = "Записать 10 с";
+  $("micStatus").textContent = "Готово к записи";
+  $("micLevel").textContent = "";
+  drawMic([]);
+}
+function drawMic(levels) {
+  const canvas = $("micWave"),
+    ctx = canvas.getContext("2d");
+  const center = canvas.height / 2,
+    step = canvas.width / 200;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  for (let i = 0; i < 200; i++) {
+    const db = levels[i] ?? -60;
+    const h = Math.max(2, ((db + 60) / 60) * (center - 5));
+    ctx.fillStyle =
+      i >= levels.length ? "#394454" : db > -3 ? "#ff9c98" : "#92f3cd";
+    ctx.fillRect(i * step, center - h, step - 2, 2 * h);
+  }
+}
+function micWav(pcm) {
+  const header = new DataView(new ArrayBuffer(44));
+  const tag = (i, s) =>
+    [...s].forEach((c, j) => header.setUint8(i + j, c.charCodeAt(0)));
+  tag(0, "RIFF");
+  header.setUint32(4, 36 + pcm.length, true);
+  tag(8, "WAVEfmt ");
+  header.setUint32(16, 16, true);
+  header.setUint16(20, 1, true);
+  header.setUint16(22, 1, true);
+  header.setUint32(24, 16000, true);
+  header.setUint32(28, 32000, true);
+  header.setUint16(32, 2, true);
+  header.setUint16(34, 16, true);
+  tag(36, "data");
+  header.setUint32(40, pcm.length, true);
+  return new Blob([header, pcm], { type: "audio/wav" });
+}
+async function recordMic() {
+  if (micRequest) return stopMic();
+  clearMic();
+  const controller = (micRequest = new AbortController());
+  const button = $("micRecord"),
+    status = $("micStatus");
+  button.classList.add("recording");
+  button.textContent = "Остановить";
+  status.textContent = "Подключение…";
+  const bytes = new Uint8Array(320000),
+    data = new DataView(bytes.buffer);
+  const levels = [];
+  let used = 0,
+    processed = 0,
+    energy = 0,
+    failure = "";
+  try {
+    const res = await fetch("/api/microphone", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    if (res.status === 403) return lock();
+    if (!res.ok) throw Error((await res.json()).error);
+    const reader = res.body.getReader();
+    while (used < bytes.length) {
+      const { value, done } = await reader.read();
+      if (controller !== micRequest || done) break;
+      bytes.set(value, used);
+      used += value.length;
+      // Match stream.c's fixed /4096 scale and saturation. No auto gain.
+      while (processed + 2 <= used) {
+        const x = Math.min(
+          32767,
+          Math.max(-32768, data.getInt16(processed, true) * 8),
+        );
+        data.setInt16(processed, x, true);
+        energy += (x / 32768) ** 2;
+        processed += 2;
+        if (processed % 1600 === 0) {
+          levels.push(10 * Math.log10(energy / 800));
+          energy = 0;
+        }
+      }
+      drawMic(levels);
+      const db = levels.at(-1);
+      $("micLevel").textContent = Number.isFinite(db)
+        ? Math.round(db) + " dBFS"
+        : "—";
+      status.textContent =
+        "Запись · " + (processed / 32000).toFixed(1) + " / 10 с";
+    }
+  } catch (e) {
+    if (!controller.signal.aborted) failure = e.message || "Ошибка записи";
+  } finally {
+    if (controller === micRequest) {
+      micRequest = null;
+      button.classList.remove("recording");
+      button.textContent = "Записать 10 с";
+      $("micLevel").textContent = "";
+      status.textContent = failure || "Запись остановлена";
+      if (processed) {
+        micURL = URL.createObjectURL(micWav(bytes.subarray(0, processed)));
+        $("micAudio").src = micURL;
+        $("micAudio").hidden = $("micClear").hidden = false;
+        status.textContent =
+          "Записано · " + (processed / 32000).toFixed(1) + " с";
+        const peak = Math.max(...levels);
+        if (Number.isFinite(peak))
+          $("micLevel").textContent = "Макс. RMS " + Math.round(peak) + " dBFS";
+        button.textContent = "Записать заново";
+        if (failure) note(failure, true);
+      }
+    }
+  }
+}
+$("micRecord").onclick = recordMic;
+$("micClear").onclick = clearMic;
+window.addEventListener("pagehide", clearMic);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopMic();
+});
+drawMic([]);

@@ -12,6 +12,8 @@ struct Call {
     at: Instant,
 }
 static BUS: OnceLock<SyncSender<Call>> = OnceLock::new();
+pub(super) static RELOAD_COMMANDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 pub(crate) static RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(super) fn call(name: &str, args: Value) -> Result<Value, &'static str> {
     if !matches!(
@@ -63,6 +65,11 @@ impl Bridge {
     pub fn tick(&mut self, a: &mut Agent) {
         if RESET.swap(false, Ordering::Relaxed) {
             a.parked = None;
+        }
+        if RELOAD_COMMANDS.swap(false, Ordering::Relaxed) {
+            a.worker = None;
+            a.frames = 0;
+            a.retry = Instant::now();
         }
         self.pending.retain(|(rx, tx)| {
             match rx.try_recv() {

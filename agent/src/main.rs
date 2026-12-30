@@ -81,7 +81,6 @@ impl Agent {
         hardware::setup()?;
         let ini = fs::read_to_string(SETTINGS)?;
         if option(&ini, "agent", "mic_source") != Some("speex")
-            || option(&ini, "ww", "recent_context") != Some("true")
             || !Path::new("/home/tinyasr/streaming").exists()
         {
             return Err(io::Error::other("expected Speex and streaming TinyASR"));
@@ -192,10 +191,10 @@ impl Agent {
             return;
         }
         self.finish();
-        let (background, count) = if voice {
+        let count = if voice {
             self.worker
                 .as_ref()
-                .map(wake::Worker::context)
+                .map(wake::Worker::wake_samples)
                 .unwrap_or_default()
         } else {
             Default::default()
@@ -213,7 +212,7 @@ impl Agent {
             .parked
             .take()
             .and_then(|mut s| s.resume().then_some(s))
-            .unwrap_or_else(|| Live::start(self.data.context(), background, None));
+            .unwrap_or_else(|| Live::start(self.data.context(), None));
         if !audio.is_empty() {
             live.audio(audio);
         }
@@ -377,7 +376,6 @@ impl Agent {
                 "say" | "ask" => {
                     self.live = Some(Live::start(
                         Value::Null,
-                        String::new(),
                         Some((item["action"] == "ask", value.into())),
                     ));
                     self.duck = Sound::open(true);

@@ -27,6 +27,12 @@ const { chromium } = require("playwright"),
       calls.push([path, data]);
       if (path === "/api/status" && !calls.some((x) => x[0] === "/api/login"))
         return route.fulfill({ status: 403, json: {} });
+      if (path === "/api/microphone") {
+        assert.equal(request.method(), "POST");
+        const pcm = Buffer.alloc(32000);
+        pcm.writeInt16LE(1024);
+        return route.fulfill({contentType: "application/octet-stream", body: pcm});
+      }
       let v = { ok: true };
       if (path === "/api/status")
         v = {
@@ -158,7 +164,24 @@ const { chromium } = require("playwright"),
         await card.locator(".remove").first().click();
         assert.equal(await p.locator(".device").count(), 1);
       }
-      if (id === "assistant") await click("#profile button");
+      if (id === "assistant") {
+        assert(!calls.some(([path]) => path === "/api/microphone"));
+        await click("#micRecord");
+        await p.waitForSelector("#micAudio");
+        await p.waitForFunction(() => document.querySelector("#micAudio").duration === 1);
+        const wav = await p.locator("#micAudio").evaluate(async (audio) => {
+          audio.muted = true;
+          await audio.play();
+          audio.pause();
+          const view = new DataView(await (await fetch(audio.src)).arrayBuffer());
+          return [view.getUint32(24,true), view.getUint32(40,true), view.getInt16(44,true)];
+        });
+        assert.deepEqual(wav, [16000, 32000, 8192]);
+        assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        await click("#micClear");
+        assert.equal(await p.getAttribute("#micAudio", "src"), null);
+        await click("#profile button");
+      }
     }
     assert.equal(await p.inputValue("#password"), "");
     assert.equal(await p.inputValue("#login"), "alice");
