@@ -105,17 +105,30 @@ impl Usage {
         );
     }
 
+    fn cost(&self) -> store::costs::Day {
+        let seconds = self.seconds.unwrap_or_default();
+        store::costs::Day {
+            sessions: 1,
+            partial: u64::from(!self.final_seconds || self.missing),
+            seconds,
+            voice: seconds * VOICE_PER_MINUTE / 60.,
+            tokens: self.tokens_usd,
+            search: self.searches as f64 * SEARCH_PER_CALL,
+        }
+    }
+
     fn summary(&self) -> String {
+        let cost = self.cost();
         let seconds = self.seconds.map_or_else(|| "na".into(), |s| s.to_string());
-        let search = self.searches as f64 * SEARCH_PER_CALL;
-        let voice = self.seconds.map(|s| s * VOICE_PER_MINUTE / 60.);
+        let search = cost.search;
+        let voice = self.seconds.map(|_| cost.voice);
         let money = |v: Option<f64>| v.map_or_else(|| "na".into(), |x| format!("{x:.8}"));
         let total = voice.map(|v| v + self.tokens_usd + search);
         format!(
             "Live cost session={} confirmed={} partial={} seconds={seconds} voice_usd={} tokens_usd={:.8} searches={} search_usd={search:.8} estimated_usd={}",
             self.id,
             self.closed,
-            !self.final_seconds || self.missing,
+            cost.partial != 0,
             money(voice),
             self.tokens_usd,
             self.searches,
@@ -127,6 +140,9 @@ impl Usage {
 impl Drop for Usage {
     fn drop(&mut self) {
         println!("{}", self.summary());
+        if !cfg!(test) && (self.seconds.is_some() || !self.responses.is_empty() || self.closed) {
+            store::costs::record(self.cost());
+        }
     }
 }
 

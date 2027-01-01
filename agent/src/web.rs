@@ -225,6 +225,7 @@ fn request(s: &mut (impl Read + Write), host: &str, state: &Mutex<State>) -> Res
             };
             return Ok(reply(s, status, "application/json", &body.to_string(), "")?);
         }
+        "/api/costs" => store::costs::report(),
         "/api/ping" => Ok(json!({"ok":true})),
         "/api/yandex" => oauth::start(&mut st.flow),
         "/api/poll" => oauth::poll(&mut st.flow),
@@ -348,17 +349,24 @@ mod tests {
             ("local", "", 403),
             ("local", cookie.as_str(), 200),
         ] {
-            let raw = format!(
-                "POST /api/status HTTP/1.1\r\nHost: local\r\nOrigin: https://{host}\r\nContent-Length: 2\r\nCookie: {auth}\r\nContent-Type: application/json\r\n\r\n{{}}"
-            );
-            let start = raw.len();
-            let mut stream = io::Cursor::new(raw.into_bytes());
-            request(&mut stream, "local", &state).unwrap();
-            let result = String::from_utf8(stream.into_inner()[start..].to_vec()).unwrap();
-            assert!(result.starts_with(&format!("HTTP/1.1 {expected} ")));
-            let v: Value = serde_json::from_str(result.split_once("\r\n\r\n").unwrap().1).unwrap();
-            for key in ["key", "password", "music"] {
-                assert_eq!(v[key].is_boolean(), expected == 200);
+            for path in ["status", "costs"] {
+                let raw = format!(
+                    "POST /api/{path} HTTP/1.1\r\nHost: local\r\nOrigin: https://{host}\r\nContent-Length: 2\r\nCookie: {auth}\r\nContent-Type: application/json\r\n\r\n{{}}"
+                );
+                let start = raw.len();
+                let mut stream = io::Cursor::new(raw.into_bytes());
+                request(&mut stream, "local", &state).unwrap();
+                let result = String::from_utf8(stream.into_inner()[start..].to_vec()).unwrap();
+                assert!(result.starts_with(&format!("HTTP/1.1 {expected} ")));
+                let v: Value =
+                    serde_json::from_str(result.split_once("\r\n\r\n").unwrap().1).unwrap();
+                if path == "costs" {
+                    assert_eq!(v["days"].is_object(), expected == 200);
+                    continue;
+                }
+                for key in ["key", "password", "music"] {
+                    assert_eq!(v[key].is_boolean(), expected == 200);
+                }
             }
         }
     }

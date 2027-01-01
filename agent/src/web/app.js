@@ -15,6 +15,7 @@ function note(text, bad = false) {
   toastTimer = setTimeout(() => ($("toast").hidden = true), bad ? 6500 : 2800);
 }
 function lock() {
+  clearCosts();
   clearMic();
   clearInterval(polling);
   flow++;
@@ -121,7 +122,10 @@ async function load() {
   show(page);
   clearInterval(polling);
   polling = setInterval(() => {
-    if (!document.hidden) refresh();
+    if (!document.hidden) {
+      if (page === "costs") loadCosts();
+      else refresh();
+    }
   }, 4000);
 }
 click("code", async () => {
@@ -148,6 +152,10 @@ function show(id) {
     .forEach((b) =>
       b.setAttribute("aria-pressed", String(b.dataset.page === id)),
     );
+  if (id === "costs") {
+    renderCosts();
+    loadCosts();
+  }
   if (id === "sound") loadOutputs();
   if (id === "bluetooth") bluetooth("status");
   if (id === "memory") memory().catch((e) => note(e.message, true));
@@ -160,6 +168,7 @@ async function refresh() {
   if (busy || $("panel").hidden) return;
   busy = true;
   try {
+    if (page === "costs") return;
     if (page !== "sound") {
       await api("ping");
       return;
@@ -733,3 +742,138 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) stopMic();
 });
 drawMic([]);
+
+// Day keys are local calendar days on the speaker, expressed as epoch days.
+// Format as UTC to avoid shifting them again in the browser.
+let costs, period = 7, selectedDay, costRequest = 0;
+const plot = $("costPlot");
+const usd = (x) => "$" + (x > 0 && x < 0.0001 ? x.toFixed(8) : x.toFixed(4));
+const costDate = (day, month = "short") =>
+  new Date(day * 86400000).toLocaleDateString("ru-RU", { timeZone: "UTC", day: month === "2-digit" ? "2-digit" : "numeric", month });
+const costSum = (d) => d.voice + d.tokens + d.search;
+const costTime = (seconds) => {
+  const s = Math.round(seconds);
+  return s < 60 ? s + " с" : Math.floor(s / 60) + " мин " + s % 60 + " с";
+};
+function clearCosts() {
+  ++costRequest;
+  costs = selectedDay = null;
+  $("costReport").hidden = true;
+  plot.onpointermove = plot.onpointerdown = plot.onkeydown = null;
+  plot.replaceChildren();
+  plot.removeAttribute("aria-valuetext");
+  document.querySelectorAll("#costReport [id]:not(svg)").forEach(el => el.textContent = "");
+  $("costMessage").hidden = false;
+  $("costMessage").textContent = "Загрузка…";
+}
+async function loadCosts() {
+  const revision = ++costRequest;
+  try {
+    const data = await api("costs");
+    if (revision !== costRequest || $("panel").hidden) return;
+    if (JSON.stringify(costs) === JSON.stringify(data)) return;
+    if (costs?.today !== data.today) selectedDay = data.today;
+    costs = data;
+    renderCosts();
+  } catch (e) {
+    if (revision !== costRequest) return;
+    clearCosts();
+    $("costMessage").textContent = e.message;
+  }
+}
+function renderCosts() {
+  if (!costs || page !== "costs") return;
+  const { today, days, zone } = costs;
+  const first = today - period + 1;
+  const empty = { voice: 0, tokens: 0, search: 0, seconds: 0, sessions: 0, partial: 0 };
+  const rows = Array.from({ length: period }, (_, i) => days[first + i] || empty);
+  const total = { ...empty };
+  for (const d of rows) for (const key in total) total[key] += d[key];
+  $("costReport").hidden = !total.sessions;
+  $("costMessage").hidden = !!total.sessions;
+  if (!total.sessions) {
+    $("costMessage").textContent = "За этот период ещё нет завершённых сессий.";
+    return;
+  }
+  $("costDates").textContent = costDate(first) + " — " + costDate(today) + " · " + zone;
+  $("costTotal").textContent = usd(costSum(total));
+  $("costToday").textContent = usd(costSum(rows.at(-1)));
+  $("costVoice").textContent = usd(total.voice);
+  $("costTokens").textContent = usd(total.tokens);
+  $("costSearch").textContent = usd(total.search);
+  $("costCount").textContent = "Сессий за период · " + total.sessions;
+  $("costDuration").textContent = costTime(total.seconds);
+  $("costWarning").hidden = !total.partial;
+  $("costWarning").textContent = "Сессий с неполными данными — " + total.partial + ". Итог может быть занижен.";
+
+  const width = plot.clientWidth, left = 54, base = 162, height = 144;
+  const step = (width - left) / period;
+  const max = Math.max(0.0001, ...rows.map(costSum));
+  const unit = 10 ** Math.floor(Math.log10(max));
+  const top = Math.ceil(max / unit * 2) * unit / 2;
+  plot.replaceChildren();
+  function draw(tag, attrs, text) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const key in attrs) node.setAttribute(key, attrs[key]);
+    if (text) node.textContent = text;
+    plot.append(node);
+    return node;
+  }
+  for (let i = 0; i <= 3; i++) {
+    const y = base - height * i / 3;
+    draw("line", { x1: left, x2: width, y1: y, y2: y, stroke: "#384151" });
+    const v = top * i / 3;
+    draw("text", { x: left - 7, y: y + 4, "text-anchor": "end" },
+      i ? "$" + Number(v.toPrecision(2)) : "$0");
+  }
+  const cursor = draw("rect", { y: 6, width: step, height: base - 6, rx: 5, fill: "#92f3cd18" });
+  const labels = width >= 460 ? 7 : 4;
+  const ticks = new Set(Array.from({length: labels}, (_, i) => Math.round(i * (period - 1) / (labels - 1))));
+  const bar = Math.min(46, step * 0.74);
+  rows.forEach((d, i) => {
+    const x = left + step * (i + 0.5);
+    let y = base;
+    for (const [key, fill] of [["voice", "#92f3cd"], ["tokens", "#86adff"], ["search", "#d0a3ff"]]) {
+      if (!d[key]) continue;
+      const h = d[key] / top * height;
+      y -= h;
+      draw("rect", { x: x - bar / 2, y, width: bar, height: h, fill });
+    }
+    if (ticks.has(i)) draw("text", {
+      x: Math.max(left + 9, Math.min(width - 18, x)), y: 182, "text-anchor": "middle",
+    }, costDate(first + i, "2-digit"));
+  });
+  function select(index) {
+    const i = Math.min(period - 1, Math.max(0, index));
+    selectedDay = first + i;
+    cursor.setAttribute("x", left + i * step);
+    const d = rows[i];
+    const label = costDate(selectedDay, "long") + " · " + usd(costSum(d));
+    const detail = d.sessions ? "Сессий — " + d.sessions + " · " + costTime(d.seconds) +
+      (d.partial ? " · Неполные данные" : "") : "Нет завершённых сессий";
+    $("costDetail").replaceChildren(elem("strong", label), detail);
+    plot.setAttribute("aria-valuemax", period);
+    plot.setAttribute("aria-valuenow", i + 1);
+    plot.setAttribute("aria-valuetext", label + " · " + detail);
+  }
+  select(selectedDay - first);
+  plot.onpointerdown = plot.onpointermove = (e) => {
+    const x = e.clientX - plot.getBoundingClientRect().left;
+    if (x >= left) select(Math.floor((x - left) / step));
+  };
+  plot.onkeydown = (e) => {
+    const delta = { ArrowLeft: -1, ArrowRight: 1, Home: -period, End: period }[e.key];
+    if (delta) {
+      e.preventDefault();
+      select(selectedDay - first + delta);
+    }
+  };
+}
+document.querySelectorAll("#costRange button").forEach(button => {
+  button.onclick = () => {
+    period = Number(button.dataset.days);
+    for (const b of $("costRange").children) b.setAttribute("aria-pressed", String(b === button));
+    renderCosts();
+  };
+});
+window.addEventListener("resize", renderCosts);

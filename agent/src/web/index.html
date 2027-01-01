@@ -33,6 +33,7 @@
     <nav>
       <button data-page="sound">Плеер</button
       ><button data-page="assistant">Ассистент</button
+      ><button data-page="costs">Расходы</button
       ><button data-page="devices">Устройства</button
       ><button data-page="bluetooth">Bluetooth</button
       ><button data-page="memory">Память</button
@@ -165,6 +166,34 @@
         <div id="phrases"></div>
         <button class="primary">Сохранить настройки</button>
       </form>
+    </section>
+    <section id="costs" hidden>
+      <div class="card">
+        <div class="row">
+          <h2>Расходы Live</h2>
+          <div id="costRange" role="group" aria-label="Период">
+            <button data-days="7" aria-pressed="true">7 дней</button>
+            <button data-days="30" aria-pressed="false">30 дней</button>
+            <button data-days="90" aria-pressed="false">90 дней</button>
+          </div>
+        </div>
+        <p id="costMessage" role="status">Загрузка…</p>
+        <div id="costReport" hidden>
+          <div class="row costHead">
+            <div><strong id="costTotal"></strong><div id="costDates"></div></div>
+            <div>Сегодня<strong id="costToday"></strong></div>
+          </div>
+          <svg id="costPlot" role="slider" tabindex="0" aria-label="Расходы по дням" aria-valuemin="1"></svg>
+          <div id="costDetail" aria-live="polite"></div>
+          <h3>За период</h3>
+          <div class="row"><span><i></i>Голос</span><b id="costVoice"></b></div>
+          <div class="row"><span><i></i>Модель</span><b id="costTokens"></b></div>
+          <div class="row"><span><i></i>Веб-поиск</span><b id="costSearch"></b></div>
+          <div class="row costStats"><span id="costCount"></span><span id="costDuration"></span></div>
+          <p id="costWarning" hidden></p>
+        </div>
+        <p class="costFoot">Оценка в долларах США по завершённым сессиям. Сумма в счёте OpenAI может отличаться.</p>
+      </div>
     </section>
     <section id="devices" hidden>
       <h2>Устройства</h2>

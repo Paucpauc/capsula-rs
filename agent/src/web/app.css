@@ -102,6 +102,7 @@ nav button {
   margin: 18px 0;
 }
 nav {
+  flex-wrap: wrap;
   overflow: auto;
   gap: 5px;
   margin: 0 0 22px;
@@ -304,9 +305,6 @@ button:focus-visible {
 }
 
 @media (max-width: 560px) {
-  nav {
-    flex-wrap: wrap;
-  }
   nav button {
     padding: 8px 10px;
     font-size: 13px;
@@ -396,3 +394,95 @@ button:focus-visible {
   background: #ff9c98;
   color: #301418;
 }
+
+#costs {
+  font-variant-numeric: tabular-nums;
+  --model: #86adff;
+  --search: #d0a3ff;
+}
+#costRange {
+  display: flex;
+  padding: 3px;
+  border-radius: 12px;
+  background: #111620;
+}
+#costRange button {
+  color: var(--sub);
+  background: none;
+  padding: 7px 10px;
+  font-size: 13px;
+  border-radius: 9px;
+}
+#costRange [aria-pressed=true] {
+  color: var(--mint);
+  background: #243c39;
+}
+#costReport .row {
+  margin: 10px 0;
+}
+#costReport .costHead {
+  margin: 22px 0 8px;
+  color: var(--sub);
+  font-size: 13px;
+}
+.costHead strong {
+  display: block;
+  color: #f4f7ff;
+  font-size: clamp(24px, 6vw, 34px);
+  line-height: 1.35;
+}
+.costHead div:last-child {
+  text-align: right;
+}
+#costDates {
+  text-align: left;
+}
+#costToday {
+  font-size: 18px;
+  color: var(--mint);
+}
+#costPlot {
+  display: block;
+  width: 100%;
+  height: 194px;
+  cursor: crosshair;
+  touch-action: pan-y;
+  color: var(--sub);
+  font-size: 11px;
+}
+#costDetail {
+  background: #111620;
+  padding: 12px 14px;
+  border-radius: 12px;
+  color: var(--sub);
+  font-size: 13px;
+}
+#costDetail strong {
+  color: #f4f7ff;
+  font-size: 15px;
+  display: block;
+  margin-bottom: 3px;
+}
+#costReport h3 {
+  font-size: 16px;
+  margin: 22px 0 12px;
+}
+#costReport i {
+  display: inline-block;
+  background: var(--mint);
+  margin-right: 10px;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+#costReport .row:has(#costTokens) i { background: var(--model); }
+#costReport .row:has(#costSearch) i { background: var(--search); }
+.costStats {
+  padding-top: 14px;
+  border-top: 1px solid var(--edge);
+  color: var(--sub);
+  font-size: 14px;
+}
+#costWarning { color: #ffd18e; }
+#costMessage, .costFoot { margin: 18px 0 0; }
+.costFoot { font-size: 13px; }

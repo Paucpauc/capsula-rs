@@ -5,7 +5,7 @@ const { chromium } = require("playwright"),
   try {
     const p = await browser.newPage({ viewport: { width: 360, height: 800 } });
     p.setDefaultTimeout(3500);
-    let recentContext = false;
+    let recentContext = false, showCosts = false;
     let output = { mode: "local", address: "" };
     const receivers = ["00:11:22:33:44:55", "11:22:33:44:55:66"].map(
       address => ({ name: "Колонка", address, paired: true }),
@@ -28,6 +28,16 @@ const { chromium } = require("playwright"),
       calls.push([path, data]);
       if (path === "/api/status" && !calls.some((x) => x[0] === "/api/login"))
         return route.fulfill({ status: 403, json: {} });
+      if (path === "/api/costs") {
+        const days = {};
+        if (showCosts) {
+          for (const i of [0, 1, 2, 4, 5, 6, 14, 60]) {
+            days[20820 - i] = { sessions: 2, partial: i === 2 ? 1 : 0, seconds: 12 * (i + 1),
+              voice: 0.01 * (i + 1), tokens: 0.001, search: i % 2 ? 0.01 : 0 };
+          }
+        }
+        return route.fulfill({json: {today: 20820, zone: "UTC+03:00", days}});
+      }
       if (path === "/api/microphone") {
         assert.equal(request.method(), "POST");
         const pcm = Buffer.alloc(32000);
@@ -107,7 +117,7 @@ const { chromium } = require("playwright"),
     }
     assert(await p.isHidden("#outputMode"));
     assert((await p.textContent("#outputStatus")).includes("Капсула"));
-    for (const id of ["sound", "memory", "assistant", "devices", "bluetooth", "stations", "network"]) {
+    for (const id of ["sound", "memory", "assistant", "costs", "devices", "bluetooth", "stations", "network"]) {
       await click("[data-page=" + id + "]");
       await p.waitForTimeout(100);
       assert(
@@ -116,6 +126,29 @@ const { chromium } = require("playwright"),
         ),
         id + " overflow",
       );
+      if (id === "costs") {
+        await p.waitForSelector("#costMessage:text('нет завершённых')");
+        showCosts = true;
+        await click("[data-page=costs]");
+        await p.waitForSelector("#costPlot rect");
+        assert.equal(await p.textContent("#costTotal"), "$0.2660");
+        assert.equal(await p.textContent("#costToday"), "$0.0110");
+        assert(await p.isVisible("#costWarning"));
+        await p.locator("#costPlot").press("ArrowLeft");
+        assert((await p.textContent("#costDetail")).includes("$0.0310"));
+        await click("[data-days='30']");
+        assert.equal(await p.textContent("#costTotal"), "$0.4170");
+        await click("[data-days='90']");
+        assert.equal(await p.textContent("#costTotal"), "$1.0280");
+        await click("[data-days='7']");
+        assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        if (process.env.COST_PREVIEW) {
+          await p.locator("#costs").screenshot({path:"target/costs-mobile.png"});
+          await p.setViewportSize({width:960,height:900});
+          await p.locator("#costs").screenshot({path:"target/costs-desktop.png"});
+          await p.setViewportSize({width:360,height:800});
+        }
+      }
       if (id === "memory") {
         await click(".item button >> nth=0");
         assert.equal(await p.inputValue("#content"), "Тест");
@@ -207,6 +240,7 @@ const { chromium } = require("playwright"),
     assert(calls.some((x) => x[0] === "/api/profile"));
     await click("#out");
     await p.waitForSelector("#lock");
+    assert.equal(await p.textContent("#costTotal"), "");
     assert.deepEqual(errors, []);
     console.log(
       "mobile login, player, profile, devices, Bluetooth, memory, network, OAuth, logout OK",

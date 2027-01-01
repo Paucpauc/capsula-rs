@@ -1,3 +1,4 @@
+pub(crate) mod costs;
 mod notes;
 use super::*;
 use std::{
