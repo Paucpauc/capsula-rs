@@ -194,6 +194,19 @@ impl Media {
         )
         .name()
     }
+    // Query the player and AVRCP in parallel with the Live handshake.
+    // Never send Track itself: the URL can contain access credentials.
+    pub fn snapshot(&self) -> Option<Receiver<Value>> {
+        if self.source_name() == "idle" {
+            return None;
+        }
+        let track = self.track.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(current_track(track.as_ref()));
+        });
+        Some(rx)
+    }
     fn is_radio(&self) -> bool {
         self.track.as_ref().is_some_and(|t| t.station.is_some())
     }

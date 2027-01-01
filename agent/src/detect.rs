@@ -238,21 +238,30 @@ impl Voice {
         let end = millis(word.until());
         let mut last = end;
         let mut run = 0;
-        let mut late = 0;
+        let mut late_ms = 0;
+        let mut strong_ms = 0;
         let mut peak = 0_f32;
         for &Block { end: t, p, .. } in &self.blocks {
             if t <= end {
                 continue;
             }
-            if p > SPEECH {
+            if p > SPEECH || (self.sherpa && p == SPEECH) {
                 run += 1;
                 peak = peak.max(p);
                 if run >= 2 {
                     last = t;
                 }
                 if t > end + GAP {
-                    late += 1;
-                    if late >= 3 {
+                    // A short, weak bump delays acceptance but is not enough
+                    // to reject a Sherpa command. Count consecutive strong
+                    // blocks separately so a single peak cannot promote a run.
+                    late_ms += BLOCK_MS;
+                    strong_ms = if !self.sherpa || p >= 0.50 {
+                        strong_ms + BLOCK_MS
+                    } else {
+                        0
+                    };
+                    if strong_ms >= 96 || late_ms >= 256 {
                         let voiced = (run * BLOCK_MS).min(t - end);
                         return Err(format!(
                             "speech_continued word_end_ms={end} after_ms={} voiced_ms={voiced} tail_vad_peak={peak:.3}",
@@ -262,7 +271,8 @@ impl Voice {
                 }
             } else {
                 run = 0;
-                late = 0;
+                late_ms = 0;
+                strong_ms = 0;
                 peak = 0.;
                 if t >= last + GAP {
                     return Ok(true);
@@ -742,4 +752,58 @@ fn sherpa_volume_command_onset_and_quality() {
     }
     assert_eq!(v.quality(&words, true), Err("low_asr"));
     assert_eq!(v.quality(&[word(23320, 0.439)], true), Ok(()));
+}
+
+#[test]
+fn sherpa_next_waits_out_weak_tail() {
+    for (burst, accepted) in [
+        (vec![0.20, 0.256, 0.19], true),
+        (vec![0.49; 7], true),
+        (vec![0.15; 8], false),
+        (vec![0.50; 3], false),
+        (vec![0.6, 0.7, 0.2, 0.9], true),
+        (vec![0.2, 0.5, 0.7, 0.6], false),
+        (vec![0.2, 0.2, 0.2, 0.01, 0.2, 0.2, 0.2, 0.2], true),
+    ] {
+        let mut d = Detector::default();
+        d.voice.sherpa = true;
+        // The decoder ended the word at 4000 ms. Allow the final sound
+        // to extend beyond the stamp, then add a separate burst at 4576 ms.
+        for end in (3008..=4576).step_by(32) {
+            d.vad(
+                end,
+                if end > 3712 && end <= 4192 {
+                    0.987
+                } else {
+                    0.01
+                },
+            );
+        }
+        d.update(
+            vec![Word {
+                text: "дальше".into(),
+                start: 3.712,
+                end: Some(4.),
+                score: Some(0.265),
+            }],
+            4000 * 16,
+        );
+        assert!(d.pending.is_some());
+        let mut t = 4576;
+        for &p in &burst {
+            t += BLOCK_MS;
+            d.vad(t, p);
+            assert_eq!(d.poll(t * 16), None);
+        }
+        assert_eq!(d.pending.is_some(), accepted, "{burst:?}");
+        for _ in 0..15 {
+            t += BLOCK_MS;
+            d.vad(t, 0.01);
+        }
+        assert_eq!(
+            d.poll(t * 16),
+            accepted.then_some(Action::Next),
+            "{burst:?}"
+        );
+    }
 }

@@ -207,11 +207,13 @@ impl Agent {
             w.park()
         }
         self.duck = Sound::open(true);
+        let player = self.media.snapshot();
         let live = self
             .parked
             .take()
+            .filter(|_| player.is_none())
             .and_then(|mut s| s.resume().then_some(s))
-            .unwrap_or_else(|| Live::start(self.data.context(), background, None));
+            .unwrap_or_else(|| Live::start(self.data.context(), background, player, None));
         if !audio.is_empty() {
             live.audio(audio);
         }
@@ -376,6 +378,7 @@ impl Agent {
                     self.live = Some(Live::start(
                         Value::Null,
                         String::new(),
+                        None,
                         Some((item["action"] == "ask", value.into())),
                     ));
                     self.duck = Sound::open(true);
@@ -450,7 +453,6 @@ impl Agent {
                     return false;
                 }
                 Event::Speech => {
-                    live.track_reply = false;
                     live.schedule_reply = false;
                     if self.output.is_some()
                         || self.first_output.is_some_and(|t| t.elapsed() >= ms(200))
@@ -476,9 +478,6 @@ impl Agent {
                     if self.jobs.len() >= 4 {
                         return false;
                     }
-                    live.track_reply = self.jobs.is_empty()
-                        && calls.len() == 1
-                        && calls[0]["name"] == "get_current_track";
                     self.jobs.push(tools::dispatch(
                         calls,
                         &mut self.media,
@@ -567,11 +566,10 @@ impl Agent {
             }
         }
         let drained = self.output.is_none() && self.jobs.is_empty();
-        let track_done = drained && live.track_answer_done();
         let schedule_done = drained && live.schedule_answer_done();
-        if (track_done || schedule_done || live.expired()) && self.prebuffer.is_empty() {
+        if (schedule_done || live.expired()) && self.prebuffer.is_empty() {
             println!(
-                "Live mic off track_done={track_done} schedule_done={schedule_done} turn={:?} pending={}",
+                "Live mic off schedule_done={schedule_done} turn={:?} pending={}",
                 live.turn, live.pending
             );
             if live.park() {
