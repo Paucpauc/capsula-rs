@@ -21,7 +21,7 @@ pub fn option<'a>(ini: &'a str, section: &str, key: &str) -> Option<&'a str> {
     }
     None
 }
-pub fn save_volume(n: i32) {
+fn save_local_volume(n: i32) {
     let Ok(ini) = fs::read_to_string(SETTINGS) else {
         return;
     };
@@ -91,7 +91,7 @@ pub fn pulse_env() -> io::Result<()> {
         .flatten()
         .filter(|e| e.file_name().as_encoded_bytes().starts_with(b"pulse-"))
         .map(|e| e.path().join("native"))
-        .filter(|p| p.exists())
+        .filter(|p| std::os::unix::net::UnixStream::connect(p).is_ok())
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
         .ok_or(io::Error::other("Pulse"))?;
     // SAFETY: startup is still single threaded.
@@ -99,7 +99,12 @@ pub fn pulse_env() -> io::Result<()> {
     Ok(())
 }
 pub fn setup() -> io::Result<()> {
-    pulse_env()?;
+    if pulse_env().is_err() || pactl(&["info"]).is_none() {
+        Command::new("/etc/init.d/S50pulseaudio")
+            .arg("start")
+            .status()?;
+        pulse_env()?;
+    }
     let modules = pactl(&["list", "short", "modules"]).ok_or(io::Error::other("pactl"))?;
     if !modules.contains("trigger_roles=capsula-live") {
         pactl(&[
@@ -125,48 +130,66 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
 pub fn pactl(args: &[&str]) -> Option<String> {
     run("/usr/bin/pactl", args)
 }
-pub fn volume() -> Option<i32> {
-    pactl(&["get-sink-volume", "master"])?
-        .split_whitespace()
-        .find_map(|w| w.strip_suffix('%')?.parse().ok())
-}
-pub fn set_volume(n: i32) -> bool {
-    let value = format!("{n}%");
-    if pactl(&["set-sink-volume", "master", &value]).is_none() {
-        return false;
-    }
-    if let Some((_, sink)) = route() {
-        pactl(&["set-sink-volume", &sink, &value]);
-    }
-    ui(&format!("overlay volume {n} 5000"));
-    true
-}
+pub(crate) mod cast;
+mod levels;
+pub use levels::{save_volume, set_volume, volume};
 fn parse_output(config: &str) -> Option<(&str, &str)> {
     let mut fields = config.split_whitespace();
     let mode = fields.next()?;
     let addr = fields.next()?;
-    (matches!(mode, "music" | "all" | "both") && address(addr) && fields.next().is_none())
-        .then_some((mode, addr))
+    (matches!(mode, "music" | "all" | "both")
+        && (address(addr) || (mode == "music" && cast::valid(addr)))
+        && fields.next().is_none())
+    .then_some((mode, addr))
 }
 
-fn output() -> Option<(String, String)> {
-    let config = fs::read_to_string(ROUTE).ok()?;
-    let (mode, addr) = parse_output(&config)?;
-    Some((mode.into(), addr.into()))
+// The player reads only the first two fields. An optional second line
+// preserves an existing all/both route for non-music streams.
+fn select_route(config: &str, music: bool) -> Option<(&str, &str)> {
+    let mut lines = config.lines();
+    let first = lines.next()?;
+    if music {
+        return parse_output(first);
+    }
+    parse_output(lines.next().unwrap_or(first)).filter(|(mode, _)| *mode != "music")
+}
+
+fn music_config(config: &str, id: &str) -> String {
+    let mut next = if id == "local" {
+        "local -\n".to_owned()
+    } else {
+        format!("music {id}\n")
+    };
+    if let Some((mode, addr)) = select_route(config, false) {
+        next.push_str(&format!("{mode} {addr}\n"));
+    }
+    next
+}
+
+fn config_output() -> String {
+    fs::read_to_string(ROUTE).unwrap_or_default()
 }
 
 pub fn audio_output() -> Value {
-    match output() {
+    match select_route(&config_output(), true) {
         Some((mode, addr)) => json!({"mode":mode,"address":addr}),
         None => json!({"mode":"local","address":""}),
     }
 }
-fn route() -> Option<(String, String)> {
-    let (mode, addr) = output()?;
-    Some((
-        mode,
-        format!("bluez_sink.{}.a2dp_sink", addr.replace(':', "_")),
-    ))
+fn bt_sink(addr: &str) -> String {
+    if cast::valid(addr) {
+        return "capsula_cast".into();
+    }
+    format!("bluez_sink.{}.a2dp_sink", addr.replace(':', "_"))
+}
+fn targets() -> Vec<String> {
+    let mut sinks: Vec<_> = config_output()
+        .lines()
+        .filter_map(parse_output)
+        .map(|(_, addr)| bt_sink(addr))
+        .collect();
+    sinks.dedup();
+    sinks
 }
 fn address(s: &str) -> bool {
     s.len() == 17
@@ -174,15 +197,11 @@ fn address(s: &str) -> bool {
             .all(|w| w.len() == 2 && w.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 fn sink(music: bool) -> String {
-    if let Some((mode, target)) = route() {
-        match mode.as_str() {
-            "both" => return "capsula_both".into(),
-            "all" => return target,
-            "music" if music => return target,
-            _ => {}
-        }
+    match select_route(&config_output(), music) {
+        Some(("both", _)) => "capsula_both".into(),
+        Some((_, addr)) => bt_sink(addr),
+        None => "master".into(),
     }
-    "master".into()
 }
 pub struct Sound(Child);
 impl Sound {
@@ -382,25 +401,43 @@ fn bluez() -> bool {
     }
     true
 }
-fn move_streams() {
-    let list = pactl(&["list", "sink-inputs"]).unwrap_or_default();
+// The player reopens pacat on route changes. Moving its ducked stream or
+// the live trigger during speech can terminate PulseAudio on the speaker.
+fn stream_route(block: &str, modules: &str, music_only: bool) -> Option<bool> {
+    if phone::is_input(block, modules) {
+        return Some(true);
+    }
+    if music_only
+        || block.contains("media.role = \"music\"")
+        || block.contains("media.role = \"capsula-live\"")
+    {
+        return None;
+    }
+    block
+        .contains("application.name = \"micro_hal-spk\"")
+        .then_some(false)
+}
+fn move_streams(music_only: bool) -> bool {
+    let Some(list) = pactl(&["list", "sink-inputs"]) else {
+        return false;
+    };
+    let mut ok = true;
     let modules = pactl(&["list", "short", "modules"]).unwrap_or_default();
     for block in list.split("Sink Input #").skip(1) {
         let id = block.lines().next().unwrap_or("").trim();
-        let trigger = block.contains("media.role = \"capsula-live\"");
-        let phone = phone::is_input(block, &modules);
-        if trigger || phone || block.contains("application.name = \"micro_hal-spk\"") {
-            pactl(&[
-                "move-sink-input",
-                id,
-                &sink(phone || trigger || block.contains("media.role = \"music\"")),
-            ]);
+        if let Some(music) = stream_route(block, &modules, music_only) {
+            ok &= pactl(&["move-sink-input", id, &sink(music)]).is_some();
         }
     }
+    ok
 }
 fn local() {
+    cast::stop();
     let _ = fs::remove_file(ROUTE);
-    move_streams();
+    move_streams(false);
+    unload_combined();
+}
+fn unload_combined() {
     for l in pactl(&["list", "short", "modules"])
         .unwrap_or_default()
         .lines()
@@ -412,23 +449,70 @@ fn local() {
     }
 }
 pub fn watch_route() {
-    if let Some((_, target)) = route()
-        && pactl(&["list", "short", "sinks"]).is_some_and(|s| !s.contains(&target))
-    {
-        local()
+    let config = config_output();
+    let music = select_route(&config, true);
+    let voice = select_route(&config, false);
+    // The music player can outlive the agent. Reattach only on startup,
+    // never after the receiver has ended a session during normal operation.
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        if let Some(("music", id)) = music
+            && cast::valid(id)
+            && !cast::active()
+            && player("status").is_some_and(|s| s.starts_with("status state=playing "))
+            && pactl(&["list", "short", "sinks"]).is_some_and(|s| s.contains("capsula_cast"))
+        {
+            let _ = set_music_output(id);
+        }
+    });
+    if music.is_none() && voice.is_none() {
+        return;
+    }
+    let Some(sinks) = pactl(&["list", "short", "sinks"]) else {
+        return;
+    };
+    let missing = |(_, addr): (&str, &str)| {
+        !sinks.contains(&bt_sink(addr)) || (cast::valid(addr) && !cast::active())
+    };
+    let lost_music = music.is_some_and(missing);
+    let lost_voice = voice.is_some_and(missing);
+    if !lost_music && !lost_voice {
+        return;
+    }
+    if config.lines().nth(1).is_none() {
+        local();
+        return;
+    }
+    let next = if lost_voice {
+        music_config(
+            "",
+            music
+                .filter(|_| !lost_music)
+                .map_or("local", |(_, addr)| addr),
+        )
+    } else {
+        music_config(&config, "local")
+    };
+    if store::atomic(Path::new(ROUTE), next.as_bytes()).is_ok() {
+        move_streams(!lost_voice);
+        if lost_voice {
+            unload_combined();
+        }
     }
 }
-fn bt_helper(args: &[&str]) -> Option<Value> {
-    let path = if Path::new("/home/capsula-rs/btoutput").exists() {
+fn helper_path() -> &'static str {
+    if Path::new("/home/capsula-rs/btoutput").exists() {
         "/home/capsula-rs/btoutput"
     } else {
         "/home/microp/micro_hal/bins/btoutput"
-    };
-    serde_json::from_str(&run(path, args)?).ok()
+    }
+}
+fn bt_helper(args: &[&str]) -> Option<Value> {
+    serde_json::from_str(&run(helper_path(), args)?).ok()
 }
 
-fn switch_output(mode: &str, addr: &str) -> Result<(), &'static str> {
-    let target = format!("bluez_sink.{}.a2dp_sink", addr.replace(':', "_"));
+fn ensure_receiver(addr: &str) -> Result<String, &'static str> {
+    let target = bt_sink(addr);
     let ready = || pactl(&["list", "short", "sinks"]).is_some_and(|s| s.contains(&target));
     if !ready() {
         bt_helper(&["connect", addr]);
@@ -442,10 +526,12 @@ fn switch_output(mode: &str, addr: &str) -> Result<(), &'static str> {
             return Err("no_audio_sink");
         }
     }
+    Ok(target)
+}
+fn switch_output(mode: &str, addr: &str) -> Result<(), &'static str> {
+    let target = ensure_receiver(addr)?;
     local();
-    if let Some(n) = volume() {
-        pactl(&["set-sink-volume", &target, &format!("{n}%")]);
-    }
+    levels::restore(addr)?;
     if mode == "both"
         && pactl(&[
             "load-module",
@@ -463,7 +549,7 @@ fn switch_output(mode: &str, addr: &str) -> Result<(), &'static str> {
         local();
         return Err("bluetooth_unavailable");
     }
-    move_streams();
+    move_streams(false);
     Ok(())
 }
 
@@ -483,6 +569,11 @@ fn player_outputs() -> Result<Vec<Value>, &'static str> {
         .ok_or("Не удалось получить список аудиовыходов")
 }
 
+fn available_outputs() -> Vec<Value> {
+    let mut devices = player_outputs().unwrap_or_default();
+    devices.extend(cast::devices());
+    devices
+}
 // Called only from an authenticated HTTPS worker. Pairing can take up to 40s.
 pub fn bluetooth_panel(data: &Value) -> Result<Value, &'static str> {
     static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -492,11 +583,13 @@ pub fn bluetooth_panel(data: &Value) -> Result<Value, &'static str> {
     let command = string(&data["command"]);
     let addr = string(&data["address"]);
     match command {
-        "outputs" => return Ok(json!({"devices":player_outputs()?, "output":audio_output()})),
+        "outputs" => return Ok(json!({"devices":available_outputs(), "output":audio_output()})),
         "output" => {
             let mode = string(&data["mode"]);
             if mode == "local" && addr.is_empty() {
                 local();
+            } else if mode == "music" && cast::valid(addr) {
+                set_music_output(addr).map_err(|_|"Не удалось запустить Google Cast. Проверьте телевизор и подключение к сети.")?;
             } else if matches!(mode, "music" | "all" | "both") && address(addr) {
                 if !player_outputs()?.iter().any(|d| d["address"] == addr) {
                     return Err("Сначала создайте пару во вкладке Bluetooth");
@@ -569,14 +662,79 @@ fn bluetooth_panel_rejects_invalid_inputs() {
         assert!(bluetooth_panel(&payload).is_err());
     }
 }
+fn music_outputs(devices: &[Value]) -> Value {
+    let mut outputs = vec![json!({"id":"local","type":"built_in","name":"Встроенный динамик"})];
+    outputs.extend(devices.iter().map(|d| {
+        if d["type"]=="cast" {return json!({"id":d["address"],"name":d["name"],"model":d["model"],"type":"google_cast"})}
+        json!({"id":d["address"], "type":"bluetooth", "name":d["name"],
+               "connected":d["connected"], "paired":d["paired"]})
+    }));
+    json!({"devices":outputs})
+}
+
+fn set_music_output(id: &str) -> Result<Value, &'static str> {
+    static SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SWITCH.try_lock().map_err(|_| "audio_busy")?;
+    let old = config_output();
+    if cast::valid(id) {
+        cast::start(id)?;
+        if let Err(reason) = levels::restore(id) {
+            cast::stop();
+            return Err(reason);
+        }
+    } else if id != "local" {
+        if !address(id)
+            || !player_outputs()
+                .map_err(|_| "bluetooth_unavailable")?
+                .iter()
+                .any(|d| d["address"] == id)
+        {
+            return Err("unknown_music_output");
+        }
+        if !bluez() {
+            return Err("bluetooth_unavailable");
+        }
+        ensure_receiver(id)?;
+        levels::restore(id)?;
+    }
+    let next = music_config(&old, id);
+    let save = |config: &str| {
+        store::atomic(Path::new(ROUTE), config.as_bytes()).map_err(|_| "audio_route_failed")
+    };
+    if let Err(e) = save(&next) {
+        if cast::valid(id) {
+            cast::stop()
+        }
+        return Err(e);
+    }
+    if !move_streams(true) {
+        if cast::valid(id) {
+            cast::stop()
+        }
+        save(&old)?;
+        move_streams(true);
+        return Err("audio_route_failed");
+    }
+    if !cast::valid(id) {
+        cast::stop()
+    }
+    Ok(json!({"id":id,"status":"switched"}))
+}
+
 pub fn bt(name: &str, a: &Value) -> Value {
     let fail = err("bluetooth_unavailable");
+    if name == "list_music_outputs" {
+        return music_outputs(&available_outputs());
+    }
+    if name == "set_music_output" {
+        return set_music_output(string(&a["id"])).unwrap_or_else(err);
+    }
     if name == "set_bluetooth" {
         let Some(enabled) = a["enabled"].as_bool() else {
             return err("invalid_arguments");
         };
         if !enabled {
-            if route().is_some() {
+            if targets().iter().any(|s| s.starts_with("bluez_sink.")) {
                 local()
             }
             property("Discoverable", "<false>");
@@ -706,4 +864,51 @@ fn player_output_selection() {
         paired_outputs(list.clone()).unwrap(),
         vec![list[0].clone(), list[1].clone()]
     );
+}
+
+#[test]
+fn music_switch_keeps_voice_route() {
+    let id = "AA:BB:CC:DD:EE:02";
+    for original in [
+        "",
+        "music AA:BB:CC:DD:EE:01",
+        "all AA:BB:CC:DD:EE:01",
+        "both AA:BB:CC:DD:EE:01",
+    ] {
+        let external = music_config(original, id);
+        let local = music_config(&external, "local");
+        assert_eq!(select_route(&external, true), Some(("music", id)));
+        assert_eq!(select_route(&local, true), None);
+        for updated in [&external, &local] {
+            assert_eq!(select_route(updated, false), select_route(original, false));
+        }
+    }
+    let speech = r#"application.name = "micro_hal-spk""#;
+    let player = format!("{speech}\nmedia.role = \"music\"");
+    assert_eq!(stream_route(speech, "", true), None);
+    assert_eq!(stream_route(speech, "", false), Some(false));
+    assert_eq!(stream_route(&player, "", true), None);
+    assert_eq!(stream_route(&player, "", false), None);
+    assert_eq!(
+        stream_route("media.role = \"capsula-live\"", "", true),
+        None
+    );
+    assert_eq!(stream_route("media.role = \"filter\"", "", true), None);
+}
+
+#[test]
+fn music_choices_have_stable_ids_even_for_duplicate_names() {
+    let devices = paired_outputs(json!([
+        {"name":"A","address":"AA:BB:CC:DD:EE:01","paired":true},
+        {"name":"A","address":"AA:BB:CC:DD:EE:02","connected":true},
+        {"name":"B","address":"AA:BB:CC:DD:EE:03","paired":false}
+    ]))
+    .unwrap();
+    let result = music_outputs(&devices);
+    let choices = result["devices"].as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    assert_eq!(choices[0]["id"], "local");
+    assert_eq!(choices[1]["id"], devices[0]["address"]);
+    assert_eq!(choices[2]["id"], devices[1]["address"]);
+    assert_eq!(set_music_output("A"), Err("unknown_music_output"));
 }

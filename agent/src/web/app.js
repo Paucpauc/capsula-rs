@@ -258,15 +258,18 @@ let currentOutput = { mode: "local", address: "" };
 let outputDirty = false, outputBusy = false, outputRevision = 0;
 function outputChoice() {
   const address = val("receiver");
-  return { address, mode: address ? val("outputMode") : "local" };
+  return { address, mode: address.startsWith("cast:") ? "music" : address ? val("outputMode") : "local" };
 }
 function updateOutput() {
   const { mode, address } = outputChoice();
   outputDirty = address !== currentOutput.address || mode !== currentOutput.mode;
-  $("outputModes").hidden = !address;
-  $("outputHint").textContent = {
+  const cast = address.startsWith("cast:");
+  $("outputModes").hidden = !address || cast;
+  $("outputHint").textContent = cast
+    ? "Google Cast передаёт только музыку. Возможна задержка в несколько секунд. Ползунок меняет громкость потока."
+    : {
     local: $("receiver").options.length === 1
-      ? "Чтобы добавить колонку или наушники, создайте пару во вкладке Bluetooth."
+      ? "Включите Google Cast в той же сети и нажмите «Обновить» или создайте пару по Bluetooth."
       : "Весь звук на встроенном динамике.",
     music: "Голос ассистента останется на Капсуле.",
     all: "Музыка и голос ассистента будут звучать на выбранном устройстве.",
@@ -296,13 +299,18 @@ async function loadOutputs() {
     select.replaceChildren(new Option("Капсула", ""));
     for (const d of devices) {
       const duplicate = devices.some((v) => v !== d && v.name === d.name);
-      select.add(new Option(duplicate ? d.name + " · " + d.address : d.name, d.address));
+      const label = d.type === "cast" ? [d.name, d.model, "Google Cast"].filter(Boolean).join(" · ") : d.name;
+      select.add(new Option(duplicate ? label + " · " + d.address : label, d.address));
     }
     showOutput(output, true);
   } catch (e) {
     if (revision === outputRevision) note(e.message, true);
   }
 }
+$("refreshOutputs").onclick = async () => {
+  $("refreshOutputs").disabled = true;
+  try { await loadOutputs(); } finally { $("refreshOutputs").disabled = false; }
+};
 $("openBluetooth").onclick = () => show("bluetooth");
 $("receiver").onchange = $("outputMode").onchange = updateOutput;
 $("applyOutput").onclick = async () => {
@@ -321,6 +329,7 @@ $("applyOutput").onclick = async () => {
     ++outputRevision;
     $("receiver").disabled = $("outputMode").disabled = false;
     $("applyOutput").textContent = "Переключить";
+    refresh();
     updateOutput();
   }
 };

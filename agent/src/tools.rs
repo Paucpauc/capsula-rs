@@ -94,7 +94,7 @@ pub fn dispatch(
     calls: Vec<Value>,
     media: &mut media::Media,
     data: &mut store::Store,
-    volume: &mut Option<(i32, Instant)>,
+    volume: &mut Option<Instant>,
 ) -> Receiver<Results> {
     dispatch_live(calls, None, media, data, volume)
 }
@@ -104,7 +104,7 @@ pub fn dispatch_live(
     timing: Option<&str>,
     media: &mut media::Media,
     data: &mut store::Store,
-    volume: &mut Option<(i32, Instant)>,
+    volume: &mut Option<Instant>,
 ) -> Receiver<Results> {
     // A model can return both a scheduled and an immediate call in one batch.
     // Never execute the same requested action early.
@@ -134,6 +134,7 @@ pub fn dispatch_live(
                     | "control_player"
                     | "play_radio"
                     | "set_audio_output"
+                    | "set_music_output"
             )
         {
             println!("Live blocked tool={name} reason=schedule_required");
@@ -183,7 +184,7 @@ pub fn dispatch_live(
                         if n == current {
                             json!({"volume_percent":current})
                         } else if hardware::set_volume(n) {
-                            *volume = Some((n, Instant::now()));
+                            *volume = Some(Instant::now());
                             json!({"volume_percent":n})
                         } else {
                             err("volume")
@@ -193,8 +194,9 @@ pub fn dispatch_live(
                     }
                 }
                 "control_device" | "set_bluetooth" | "find_audio_outputs" | "set_audio_output"
-                | "play_my_wave" | "get_current_track" | "play_radio" | "list_radio"
-                | "search_radio" | "favorite_radio" => {
+                | "list_music_outputs" | "set_music_output" | "play_my_wave"
+                | "get_current_track" | "play_radio" | "list_radio" | "search_radio"
+                | "favorite_radio" => {
                     jobs.push((id, name.to_owned(), args));
                     continue;
                 }
@@ -233,6 +235,12 @@ pub fn dispatch_live(
 }
 #[test]
 fn validate() {
+    assert!(valid("list_music_outputs", &json!({})));
+    assert!(valid("set_music_output", &json!({"id":"local"})));
+    assert!(!valid(
+        "set_music_output",
+        &json!({"id":"local","mode":"all"})
+    ));
     for action in ["pause", "resume", "next", "previous", "stop"] {
         assert!(valid("control_player", &json!({"action":action})));
     }

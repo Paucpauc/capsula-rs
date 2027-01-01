@@ -66,7 +66,7 @@ struct Agent {
     media: media::Media,
     jobs: Vec<Receiver<tools::Results>>,
     scheduled: Vec<Receiver<tools::Results>>,
-    save: Option<(i32, Instant)>,
+    save: Option<Instant>,
     volume_step: i32,
     last_ui: Instant,
     mode: &'static str,
@@ -165,10 +165,10 @@ impl Agent {
             hardware::sync(&self.ini, mode);
             std::thread::spawn(hardware::watch_route);
         }
-        if let Some((n, t)) = self.save
+        if let Some(t) = self.save
             && t.elapsed() >= secs(5)
         {
-            hardware::save_volume(n);
+            hardware::save_volume();
             self.save = None
         }
     }
@@ -228,7 +228,7 @@ impl Agent {
         let n = n.clamp(0, 100);
         if hardware::set_volume(n) {
             println!("VOLUME percent={n}");
-            self.save = Some((n, Instant::now()))
+            self.save = Some(Instant::now())
         }
     }
     fn button(&mut self, k: u16) {
@@ -698,8 +698,8 @@ fn main() -> io::Result<()> {
             );
         }
     }
-    if let Some((n, _)) = a.save {
-        hardware::save_volume(n)
+    if a.save.is_some() {
+        hardware::save_volume()
     }
     Ok(())
 }

@@ -82,7 +82,7 @@ fn field<'a>(status: &'a str, key: &str) -> Option<&'a str> {
         .filter(|v| *v != "-")
 }
 
-fn describe(status: &str, track: Option<&Track>) -> Value {
+pub(crate) fn describe(status: &str, track: Option<&Track>) -> Value {
     let state = match field(status, "state=") {
         Some("idle") => return json!({"status":"idle"}),
         Some("suspended") => "paused",
@@ -408,8 +408,13 @@ impl Media {
             self.last_check = Some(Instant::now());
             let (tx, rx) = mpsc::channel();
             self.checking = Some(rx);
+            let track = hardware::cast::streaming().then(|| self.track.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(phone::watch(duck));
+                let phone = phone::watch(duck);
+                if let Some(track) = track {
+                    hardware::cast::update(track.as_ref(), phone == phone::State::Playing);
+                }
+                let _ = tx.send(phone);
             });
         }
         if self.paused && !matches!(self.job, Some(Job::Start(_))) {

@@ -20,7 +20,11 @@ fn pulse() -> Option<String> {
             .flatten()
             .filter(|e| dir != "/tmp" || e.file_name().as_encoded_bytes().starts_with(b"pulse-"))
             .map(|e| e.path().join(suffix))
-            .filter(|p| p.metadata().is_ok_and(|m| m.file_type().is_socket()))
+            .filter(|p| {
+                p.metadata().is_ok_and(|m| {
+                    m.file_type().is_socket() && std::os::unix::net::UnixStream::connect(p).is_ok()
+                })
+            })
             .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
     };
     let path = std::env::var_os("XDG_RUNTIME_DIR")
@@ -41,6 +45,9 @@ fn route(config: &str, sinks: &str) -> String {
             .lines()
             .any(|l| l.split_whitespace().nth(1) == Some(s))
     };
+    if mode == "music" && address.starts_with("cast:") && available("capsula_cast") {
+        return "capsula_cast".into();
+    }
     if available(&target) {
         match mode {
             "both" if available("capsula_both") => return "capsula_both".into(),
@@ -50,14 +57,17 @@ fn route(config: &str, sinks: &str) -> String {
     }
     "master".into()
 }
-fn sink(server: &str) -> String {
-    if let Ok(config) = fs::read_to_string("/tmp/capsula-bt-output")
+fn config() -> String {
+    fs::read_to_string("/tmp/capsula-bt-output").unwrap_or_default()
+}
+fn sink(server: &str, config: &str) -> String {
+    if !config.is_empty()
         && let Ok(out) = Command::new("/usr/bin/pactl")
             .env("PULSE_SERVER", server)
             .args(["list", "short", "sinks"])
             .output()
     {
-        return route(&config, &String::from_utf8_lossy(&out.stdout));
+        return route(config, &String::from_utf8_lossy(&out.stdout));
     }
     "master".into()
 }
@@ -68,12 +78,16 @@ use music::music_volume;
 
 pub struct Output {
     child: Option<Child>,
+    fmt: Format,
+    route: String,
+    checked: Instant,
     drain_start: Option<Instant>,
     deadline: Instant,
     bytes_per_sec: usize,
 }
 impl Output {
     pub fn open(fmt: Format, simulate: bool) -> Result<Self> {
+        let route = if simulate { String::new() } else { config() };
         let child = if simulate {
             None
         } else {
@@ -91,7 +105,7 @@ impl Output {
                     "--latency-msec=120",
                 ])
                 .arg(format!("--volume={volume}"))
-                .arg(format!("--device={}", sink(&server)))
+                .arg(format!("--device={}", sink(&server, &route)))
                 .arg(format!("--rate={}", fmt.rate))
                 .arg(format!("--channels={}", fmt.channels))
                 .stdin(Stdio::piped())
@@ -109,6 +123,9 @@ impl Output {
         };
         Ok(Self {
             child,
+            fmt,
+            route,
+            checked: Instant::now(),
             deadline: Instant::now(),
             drain_start: None,
             bytes_per_sec: fmt.bytes(1000),
@@ -116,6 +133,12 @@ impl Output {
     }
 
     pub fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        if self.child.is_some() && self.checked.elapsed() >= Duration::from_millis(150) {
+            self.checked = Instant::now();
+            if config() != self.route {
+                *self = Self::open(self.fmt, false)?;
+            }
+        }
         if Instant::now() < self.deadline {
             return Ok(0);
         }
@@ -160,6 +183,12 @@ impl Drop for Output {
 #[test]
 fn routes() {
     let sinks = "1 master\n2 bluez_sink.AA_BB.a2dp_sink\n3 capsula_both";
+    assert_eq!(route("music cast:abc", sinks), "master");
+    assert_eq!(
+        route("music cast:abc", &format!("{sinks}\n4 capsula_cast")),
+        "capsula_cast"
+    );
+    assert_eq!(route("local -\nall AA:BB", sinks), "master");
     assert_eq!(route("both AA:BB", sinks), "capsula_both");
     assert_eq!(route("music AA:BB", sinks), "bluez_sink.AA_BB.a2dp_sink");
     assert_eq!(route("all AA:CC", sinks), "master");

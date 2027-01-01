@@ -189,6 +189,36 @@ func run(args []string) (any, error) {
 	return nil, errors.New("not found")
 }
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "cast" {
+		ctx, cancel := context.WithCancel(context.Background())
+		updates := make(chan trackLabel, 1)
+		go func() {
+			defer cancel()
+			input := json.NewDecoder(os.Stdin)
+			for {
+				var label trackLabel
+				if input.Decode(&label) != nil {
+					return
+				}
+				if label.Title != "" {
+					select {
+					case updates <- label:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}
+		}()
+		if err := cast(ctx, os.Args[2], updates); err != nil {
+			println(err.Error())
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "cast-list" {
+		json.NewEncoder(os.Stdout).Encode(discover())
+		return
+	}
 	value, err := run(os.Args[1:])
 	if err != nil {
 		reason := "bluetooth_unavailable"

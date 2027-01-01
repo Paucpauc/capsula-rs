@@ -11,6 +11,7 @@ const { chromium } = require("playwright"),
     const receivers = ["00:11:22:33:44:55", "11:22:33:44:55:66"].map(
       address => ({ name: "Колонка", address, paired: true }),
     );
+    const tv = { name: "Экран", address: "cast:" + "a".repeat(32), model: "Model", type: "cast" };
     const bt = {
       enabled: true, name: "Капсула", discoverable: true,
       devices: [{name: "Телефон", address: "AA:BB:CC:DD:EE:FF", paired: true, connected: true}],
@@ -119,6 +120,16 @@ const { chromium } = require("playwright"),
     }
     assert(await p.isHidden("#outputMode"));
     assert((await p.textContent("#outputStatus")).includes("Капсула"));
+    receivers.push(tv);
+    await click("#refreshOutputs");
+    await p.waitForSelector("#receiver option:nth-child(4)", {state: "attached"});
+    await p.selectOption("#receiver", tv.address);
+    assert(await p.isHidden("#outputMode"));
+    assert((await p.textContent("#outputHint")).includes("Google Cast"));
+    await click("#applyOutput");
+    await p.waitForSelector("#applyOutput:disabled:text('Переключить')");
+    assert.deepEqual(output, {mode:"music", address:tv.address});
+    assert((await p.textContent("#outputStatus")).includes("Экран"));
     for (const id of ["sound", "memory", "assistant", "schedule", "costs", "devices", "bluetooth", "stations", "network"]) {
       await click("[data-page=" + id + "]");
       await p.waitForTimeout(100);

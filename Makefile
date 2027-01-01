@@ -17,7 +17,7 @@ build:
 	cargo build --locked -p capsula-agent -p capsula-player --release --target $(UI_TARGET)
 
 .PHONY: package
-target/btoutput: tools/btoutput/main.go tools/btoutput/go.mod tools/btoutput/go.sum
+target/btoutput: $(wildcard tools/btoutput/*.go) tools/btoutput/go.mod tools/btoutput/go.sum
 	mkdir -p target
 	cd tools/btoutput && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o ../../target/btoutput .
 
