@@ -210,6 +210,50 @@ impl Store {
     pub fn snapshot(&self) -> Value {
         json!({"facts":self.facts,"notes":self.notes})
     }
+    fn alarms_snapshot(&self) -> Value {
+        json!({
+            "timezone": self.facts["timezone"],
+            "alarms": self.alarms["alarms"].as_array().map(|list| list.iter().map(public).collect::<Vec<_>>()),
+            "timer_seconds": self.remaining(),
+            "timer": self.timer.as_ref().map(|(_, i)| i),
+            "ringing": self.ringing.is_some()
+        })
+    }
+    // The web view includes the speaker's date and display labels, never
+    // device HTTP settings. Keep get_alarms for Live unchanged.
+    pub fn schedule(&self, devices: &[devices::Device]) -> Value {
+        let mut view = self.alarms_snapshot();
+        let zone = string(&self.facts["timezone"]);
+        if let Some((date, _, _)) = local(zone, now()) {
+            view["today"] = json!(date);
+        }
+        view["ringing_timer"] = json!(self.ringing.is_some_and(|(_, id)| id == 0));
+        view["queued"] = json!(
+            self.due
+                .iter()
+                .map(|i| json!({
+                    "id":i["id"],"action":i["action"],"value":i["value"]
+                }))
+                .collect::<Vec<_>>()
+        );
+        for key in ["alarms", "queued", "timer"] {
+            let items = match &mut view[key] {
+                Value::Array(items) => items.as_mut_slice(),
+                Value::Object(_) => std::slice::from_mut(&mut view[key]),
+                _ => continue,
+            };
+            for item in items {
+                let id = match string(&item["action"]) {
+                    "control_device" => string(&item["value"]),
+                    "set_light" if item["value"] == "true" => "light_on",
+                    "set_light" => "light_off",
+                    _ => continue,
+                };
+                item["label"] = json!(devices::action_label(devices, id));
+            }
+        }
+        view
+    }
     pub fn context(&self) -> Value {
         let mut v = self.facts.clone();
         if v.is_object() {
@@ -346,9 +390,7 @@ impl Store {
         match name {
             "save_note" | "list_notes" | "delete_note" => return self.note(name, a, time, persist),
             "recall" | "remember" | "forget" => return self.memory(name, a),
-            "get_alarms" => {
-                return json!({"timezone":self.facts["timezone"],"alarms":self.alarms["alarms"].as_array().map(|list|list.iter().map(public).collect::<Vec<_>>()),"timer_seconds":self.remaining(),"timer":self.timer.as_ref().map(|(_,i)|i),"ringing":self.ringing.is_some()});
-            }
+            "get_alarms" => return self.alarms_snapshot(),
             "set_timer" if action(a) => {
                 let Some(n) = a["seconds"].as_u64().filter(|v| (1..=86400).contains(v)) else {
                     return invalid;
@@ -522,6 +564,52 @@ mod scheduled {
             json!({"id":if enabled {"light_on"} else {"light_off"}})
         );
         assert!(s.due.is_empty() && s.ringing.is_none());
+    }
+    #[test]
+    fn schedule_is_read_only_and_resolves_actions() {
+        let mut s = store();
+        let item = json!({"hour":10,"minute":15,"day":"next","weekdays":[],"action":"say","value":"Позвонить"});
+        s.run_at("set_alarm", &item, NINE, persist);
+        s.run_at("set_alarm",&json!({"hour":7,"minute":30,"day":"next","weekdays":[1,5],"action":"set_light","value":"true"}),NINE,persist);
+        s.run(
+            "set_timer",
+            &json!({"seconds":120,"action":"control_device","value":"light_on"}),
+        );
+        s.due
+            .push_back(json!({"id":0,"action":"ask","value":"Погода"}));
+        s.ringing = Some((Instant::now(), 0));
+        let view = s.schedule(&[devices::test_device()]);
+        assert_eq!(view["alarms"][0]["date_yyyymmdd"], 20250101);
+        assert_eq!(view["alarms"][0]["value"], "Позвонить");
+        assert_eq!(view["alarms"][1]["weekdays"], json!([1, 5]));
+        assert_eq!(view["alarms"][1]["label"], "Свет · Включить");
+        assert_eq!(view["timer"]["label"], "Свет · Включить");
+        assert_eq!(view["queued"][0]["value"], "Погода");
+        assert_eq!(view["ringing_timer"], true);
+        assert!(!view.to_string().contains("http"));
+        assert_eq!(s.due.len(), 1);
+        assert!(s.alarms_snapshot()["timer"].get("label").is_none());
+    }
+    #[test]
+    fn one_am_volume_shows_in_schedule_and_runs_once() {
+        let mut s = store();
+        let midnight = NINE - 9 * 3600;
+        let args = json!({"hour":1,"minute":0,"day":"next","weekdays":[],"action":"set_volume","value":"20"});
+        assert!(tools::valid("set_alarm", &args));
+        let result = s.run_at("set_alarm", &args, midnight + 53 * 60, persist);
+        let row = s.schedule(&[])["alarms"][0].clone();
+        assert_eq!(row, result["created"]);
+        assert_eq!(row["time"], "01:00");
+        assert_eq!(row["date_yyyymmdd"], 20250101);
+        s.tick_at(midnight + 3599, persist);
+        assert!(s.due.is_empty());
+        s.tick_at(midnight + 3600, persist);
+        s.tick_at(midnight + 3601, persist);
+        assert!(s.schedule(&[])["alarms"].as_array().unwrap().is_empty());
+        let call = tools::scheduled_call(&s.due.pop_front().unwrap()).unwrap();
+        assert_eq!(call["name"], "set_volume");
+        assert_eq!(call["arguments"], r#"{"percent":20}"#);
+        assert!(s.due.is_empty());
     }
     #[test]
     fn light_in_one_minute() {

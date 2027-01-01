@@ -474,12 +474,13 @@ impl Agent {
                     println!("Live delegation pending={flag}");
                     live.delegation(flag)
                 }
-                Event::Calls(calls) => {
+                Event::Calls(calls, timing) => {
                     if self.jobs.len() >= 4 {
                         return false;
                     }
-                    self.jobs.push(tools::dispatch(
+                    self.jobs.push(tools::dispatch_live(
                         calls,
+                        timing.as_deref(),
                         &mut self.media,
                         &mut self.data,
                         &mut self.save,

@@ -101,6 +101,15 @@ pub fn catalog(devices: &[Device]) -> Vec<Value> {
         .collect()
 }
 
+pub fn action_label(devices: &[Device], id: &str) -> Option<String> {
+    devices.iter().find_map(|d| {
+        d.actions
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| format!("{} · {}", d.name, a.name))
+    })
+}
+
 pub fn execute(id: &str) -> Value {
     let p = profile::current();
     let Some(action) = p.actions().find(|a| a.id == id) else {

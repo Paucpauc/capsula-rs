@@ -33,6 +33,7 @@
     <nav>
       <button data-page="sound">Плеер</button
       ><button data-page="assistant">Ассистент</button
+      ><button data-page="schedule">Расписание</button
       ><button data-page="costs">Расходы</button
       ><button data-page="devices">Устройства</button
       ><button data-page="bluetooth">Bluetooth</button
@@ -166,6 +167,13 @@
         <div id="phrases"></div>
         <button class="primary">Сохранить настройки</button>
       </form>
+    </section>
+    <section id="schedule" hidden>
+      <div class="row scheduleHead">
+        <h2>Расписание</h2><small id="scheduleZone"></small>
+      </div>
+      <p id="scheduleStatus" role="status">Загрузка…</p>
+      <div id="scheduleList"></div>
     </section>
     <section id="costs" hidden>
       <div class="card">

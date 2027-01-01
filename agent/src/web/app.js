@@ -15,6 +15,7 @@ function note(text, bad = false) {
   toastTimer = setTimeout(() => ($("toast").hidden = true), bad ? 6500 : 2800);
 }
 function lock() {
+  clearSchedule();
   clearCosts();
   clearMic();
   clearInterval(polling);
@@ -144,6 +145,7 @@ click("out", async () => {
   lock();
 });
 function show(id) {
+  if (id !== "schedule") clearSchedule();
   if (id !== "assistant") stopMic();
   page = id;
   document.querySelectorAll("section").forEach((s) => (s.hidden = s.id !== id));
@@ -165,7 +167,9 @@ document
   .querySelectorAll("nav button")
   .forEach((b) => (b.onclick = () => show(b.dataset.page)));
 async function refresh() {
-  if (busy || $("panel").hidden) return;
+  if ($("panel").hidden) return;
+  if (page === "schedule") return loadSchedule();
+  if (busy) return;
   busy = true;
   try {
     if (page === "costs") return;
@@ -877,3 +881,209 @@ document.querySelectorAll("#costRange button").forEach(button => {
   };
 });
 window.addEventListener("resize", renderCosts);
+
+let scheduleRevision = 0,
+  timerTick;
+function clearSchedule() {
+  ++scheduleRevision;
+  clearInterval(timerTick);
+  $("scheduleList").replaceChildren();
+  $("scheduleZone").textContent = "";
+  $("scheduleStatus").textContent = "Загрузка…";
+  $("scheduleStatus").hidden = false;
+}
+
+function scheduledAction({ action, value, label }) {
+  switch (action) {
+    case "ring":
+      return "Звуковой сигнал";
+    case "say":
+      return "Напомнить · " + value;
+    case "ask":
+      return "Подготовить и озвучить ответ · " + value;
+    case "radio":
+      return "Включить радио · " + value;
+    case "play_my_wave":
+      return "Включить Мою волну";
+    case "set_light":
+      return (
+        label ||
+        (value === "true" ? "Включить свет" : "Выключить свет") +
+          " · Действие недоступно"
+      );
+    case "control_device":
+      return label || "Действие недоступно · " + value;
+    case "set_bluetooth":
+      return (value === "true" ? "Включить" : "Выключить") + " Bluetooth";
+    case "volume":
+    case "set_volume":
+      return "Установить громкость · " + value + "%";
+    case "adjust_volume":
+      return (
+        "Изменить громкость · " +
+        (Number(value) > 0 ? "+" : "") +
+        value +
+        " п. п."
+      );
+    case "control_player":
+      return (
+        {
+          pause: "Поставить на паузу",
+          resume: "Продолжить воспроизведение",
+          next: "Следующий трек",
+          previous: "Предыдущий трек",
+          stop: "Остановить воспроизведение",
+        }[value] || value
+      );
+    case "set_audio_output": {
+      try {
+        const { mode, device } = JSON.parse(value);
+        if (mode === "local") return "Вернуть звук на Капсулу";
+        const target = device || "Bluetooth";
+        if (mode === "music") return "Музыка · " + target;
+        if (mode === "both") return "Звук · Капсула и " + target;
+        if (mode === "all") return "Весь звук · " + target;
+      } catch {
+        /* Older entries may not contain valid JSON. */
+      }
+      return "Переключить аудиовыход";
+    }
+    default:
+      return [action, value].filter(Boolean).join(" · ");
+  }
+}
+
+function scheduleDate(n) {
+  return new Date(
+    Date.UTC(Math.floor(n / 10000), (Math.floor(n / 100) % 100) - 1, n % 100),
+  );
+}
+function repeatLabel(days) {
+  const pattern = days.join("");
+  if (pattern === "1234567") return "Каждый день";
+  if (pattern === "12345") return "По будням";
+  if (pattern === "67") return "По выходным";
+  return days
+    .map((n) => ["", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"][n])
+    .join(", ");
+}
+
+function renderSchedule(data) {
+  const { timer, timer_seconds, alarms, queued, today, timezone } = data;
+  clearInterval(timerTick);
+  const list = $("scheduleList");
+  list.replaceChildren();
+  $("scheduleZone").textContent = today ? timezone : "Часовой пояс не задан";
+  if (data.ringing) {
+    const banner = elem(
+      "div",
+      data.ringing_timer ? "Звонит таймер" : "Звонит будильник",
+    );
+    banner.className = "scheduleAlert";
+    list.append(banner);
+  }
+  if (timer) {
+    const card = elem("div", "");
+    card.className = "card countdown";
+    const clock = elem("strong", "");
+    clock.setAttribute("role", "timer");
+    const deadline = performance.now() + timer_seconds * 1000;
+    function tick() {
+      const left = Math.max(
+        0,
+        Math.ceil((deadline - performance.now()) / 1000),
+      );
+      clock.textContent = [
+        Math.floor(left / 3600),
+        Math.floor(left / 60) % 60,
+        left % 60,
+      ]
+        .map((n) => String(n).padStart(2, "0"))
+        .join(":");
+      if (!left) clearInterval(timerTick);
+    }
+    timerTick = setInterval(tick, 1000);
+    tick();
+    card.append(
+      elem("small", "Таймер"),
+      clock,
+      elem("div", scheduledAction(timer)),
+    );
+    list.append(card);
+  }
+  function group(title, items, when) {
+    if (!items.length) return;
+    const card = elem("div", "");
+    card.className = "card scheduleGroup";
+    card.append(elem("h3", title));
+    for (const item of items) {
+      const row = elem("div", "");
+      row.className = "scheduleItem";
+      const info = elem("div", "");
+      const type =
+        item.action === "ring"
+          ? item.id === 0
+            ? "Таймер"
+            : "Будильник"
+          : item.action === "say"
+            ? "Напоминание"
+            : item.action === "ask"
+              ? "Запрос"
+              : "Действие";
+      info.append(
+        elem("small", [when(item), type].filter(Boolean).join(" · ")),
+        elem("div", item.action === "say" ? item.value : scheduledAction(item)),
+      );
+      if (item.time) row.append(elem("strong", item.time));
+      row.append(info);
+      card.append(row);
+    }
+    list.append(card);
+  }
+  group("Ожидают выполнения", queued, () => "");
+  const byTime = (a, b) => a.time.localeCompare(b.time);
+  const once = (alarms || []).filter((a) => a.date_yyyymmdd);
+  const repeat = (alarms || []).filter((a) => !a.date_yyyymmdd);
+  group(
+    "Один раз",
+    once.sort((a, b) => a.date_yyyymmdd - b.date_yyyymmdd || byTime(a, b)),
+    (item) => {
+      const day = scheduleDate(item.date_yyyymmdd);
+      const diff = today ? (day - scheduleDate(today)) / 86400000 : null;
+      const prefix = diff === 0 ? "Сегодня, " : diff === 1 ? "Завтра, " : "";
+      return (
+        prefix +
+        day.toLocaleDateString("ru-RU", {
+          day: "numeric",
+          month: "long",
+          timeZone: "UTC",
+          year: prefix ? undefined : "numeric",
+        })
+      );
+    },
+  );
+  group("С повтором", repeat.sort(byTime), (item) =>
+    repeatLabel(item.weekdays),
+  );
+  const status = $("scheduleStatus");
+  status.textContent = !alarms
+    ? "Не удалось прочитать будильники и напоминания."
+    : !today && alarms.length
+      ? "Укажите часовой пояс колонки, чтобы события срабатывали вовремя."
+      : !list.childElementCount
+        ? "Нет активных таймеров, будильников и напоминаний."
+        : "";
+  status.hidden = !status.textContent;
+}
+
+async function loadSchedule() {
+  const revision = ++scheduleRevision;
+  try {
+    const data = await action("schedule");
+    if (revision === scheduleRevision) renderSchedule(data);
+  } catch (e) {
+    if (revision !== scheduleRevision) return;
+    clearSchedule();
+    $("scheduleStatus").textContent = e.message;
+  }
+}

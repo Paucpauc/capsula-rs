@@ -96,6 +96,16 @@ pub fn dispatch(
     data: &mut store::Store,
     volume: &mut Option<(i32, Instant)>,
 ) -> Receiver<Results> {
+    dispatch_live(calls, None, media, data, volume)
+}
+
+pub fn dispatch_live(
+    calls: Vec<Value>,
+    timing: Option<&str>,
+    media: &mut media::Media,
+    data: &mut store::Store,
+    volume: &mut Option<(i32, Instant)>,
+) -> Receiver<Results> {
     // A model can return both a scheduled and an immediate call in one batch.
     // Never execute the same requested action early.
     let deferred: Vec<_> = calls
@@ -113,6 +123,22 @@ pub fn dispatch(
         let args: Value = serde_json::from_str(string(&call["arguments"])).unwrap_or_default();
         let answer = if !valid(name, &args) {
             err("invalid_arguments")
+        } else if let Some(cue) = timing
+            && matches!(
+                name,
+                "set_volume"
+                    | "adjust_volume"
+                    | "control_device"
+                    | "set_bluetooth"
+                    | "play_my_wave"
+                    | "control_player"
+                    | "play_radio"
+                    | "set_audio_output"
+            )
+        {
+            println!("Live blocked tool={name} reason=schedule_required");
+            json!({"error":"schedule_required","time_cue":cue,
+                "instruction":"Действие не выполнено. Проверь get_alarms и вызови set_alarm или set_timer с исходным действием и сроком. Если срок неясен, уточни. Не подтверждай без сохранения."})
         } else if matches!(name, "set_timer" | "set_alarm")
             && args["action"] == "control_device"
             && !profile::current().actions().any(|a| a.id == args["value"])
@@ -249,4 +275,23 @@ fn legacy_light_alarm() {
         "control_device",
         &json!({"id":"light_on","url":"http://example.org"})
     ));
+}
+
+#[test]
+fn timed_volume_cannot_run_immediately() {
+    let mut media = media::Media::default();
+    let mut store = store::Store::open();
+    let mut volume = None;
+    let results = dispatch_live(
+        vec![json!({"call_id":"v","name":"set_volume","arguments":r#"{"percent":20}"#})],
+        Some("в час ночи"),
+        &mut media,
+        &mut store,
+        &mut volume,
+    )
+    .recv()
+    .unwrap();
+    assert_eq!(results[0].2["error"], "schedule_required");
+    assert_eq!(results[0].2["time_cue"], "в час ночи");
+    assert!(volume.is_none());
 }

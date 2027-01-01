@@ -1,3 +1,4 @@
+mod timing;
 mod usage;
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -182,7 +183,7 @@ pub enum Event {
     HangUp,
     Transcript(String),
     Pending(bool),
-    Calls(Vec<Value>),
+    Calls(Vec<Value>, Option<String>),
     Failed,
 }
 enum WriteEvent {
@@ -395,20 +396,53 @@ fn ask(text: String, usage: &mut Usage) -> Result<String> {
     Err("no result".into())
 }
 #[derive(Default)]
+struct Delegation {
+    calls: Vec<Value>,
+    timing: Option<String>,
+    schedule_answered: bool,
+}
+#[derive(Default)]
 struct Tasks {
-    items: HashMap<String, Vec<Value>>,
+    // Bounded to the current request, never logged or persisted.
+    utterance: String,
+    items: HashMap<String, Delegation>,
     handled: HashSet<String>,
+    scheduling: HashMap<String, String>,
 }
 impl Tasks {
+    fn heard(&mut self, delta: &str) {
+        self.utterance.extend(
+            delta
+                .chars()
+                .take(2048usize.saturating_sub(self.utterance.len())),
+        );
+        if !self.items.is_empty()
+            && let Some(cue) = timing::cue(&self.utterance)
+        {
+            for task in self.items.values_mut() {
+                task.timing.get_or_insert_with(|| cue.clone());
+            }
+        }
+    }
+    fn awaiting_schedule(&self) -> bool {
+        self.items
+            .values()
+            .any(|task| task.timing.is_some() && !task.schedule_answered)
+    }
+
     fn process(&mut self, e: &Value) -> Option<Event> {
         if e["type"] == "session.delegation.created" && e["delegation"]["target"] == "responses" {
             self.items
                 .entry(e["delegation"]["id"].as_str()?.into())
-                .or_default();
+                .or_insert_with(|| Delegation {
+                    timing: timing::cue(&self.utterance),
+                    ..Default::default()
+                });
             return Some(Event::Pending(true));
         }
         let id = e["delegation_id"].as_str()?;
-        let list = self.items.get_mut(id)?;
+        let task = self.items.get_mut(id)?;
+        let list = &mut task.calls;
         let n = &e["event"];
         match string(&n["type"]) {
             "response.web_search_call.searching" | "response.web_search_call.completed" => {
@@ -419,11 +453,18 @@ impl Tasks {
                 if i["type"] == "function_call"
                     && self.handled.insert(i["call_id"].as_str()?.into())
                 {
+                    if matches!(
+                        string(&i["name"]),
+                        "set_alarm" | "set_timer" | "cancel_alarm"
+                    ) {
+                        self.scheduling
+                            .insert(string(&i["call_id"]).into(), id.into());
+                    }
                     list.push(i.clone())
                 }
             }
             "response.completed" if !list.is_empty() => {
-                return Some(Event::Calls(std::mem::take(list)));
+                return Some(Event::Calls(std::mem::take(list), task.timing.clone()));
             }
             "response.completed"
             | "response.failed"
@@ -431,6 +472,9 @@ impl Tasks {
             | "response.incomplete"
             | "error" => {
                 self.items.remove(id);
+                if self.items.is_empty() {
+                    self.utterance.clear();
+                }
                 return Some(Event::Pending(!self.items.is_empty()));
             }
             _ => {}
@@ -588,6 +632,12 @@ fn exchange<S: Read + Write>(
                 Ok(WriteEvent::Audio(_)) => {}
                 Ok(WriteEvent::Reply(answers)) => {
                     for (id, out) in answers {
+                        if let Some(task_id) = tasks.scheduling.remove(&id)
+                            && let Some(task) = tasks.items.get_mut(&task_id)
+                            && out.get("error").is_none()
+                        {
+                            task.schedule_answered = true;
+                        }
                         seq += 1;
                         send(
                             ws,
@@ -630,6 +680,9 @@ fn exchange<S: Read + Write>(
                 tx.send(Event::Ready)?
             }
             _ if !ready => {}
+            // Live sometimes starts a confirmation before the tool returns.
+            "session.output_audio.delta" | "session.output_transcript.delta"
+                if tasks.awaiting_schedule() => {}
             "session.output_audio.delta" => {
                 let pcm = B64.decode(string(&e["delta"]))?;
                 if pcm.len() % 2 != 0 {
@@ -638,6 +691,9 @@ fn exchange<S: Read + Write>(
                 tx.send(Event::Audio(pcm))?
             }
             "session.output_transcript.delta" if !announcement => {
+                if tasks.items.is_empty() {
+                    tasks.utterance.clear();
+                }
                 let delta = string(&e["delta"]);
                 if !delta.trim().is_empty() {
                     tx.send(Event::Transcript(delta.into()))?
@@ -645,6 +701,7 @@ fn exchange<S: Read + Write>(
             }
             "session.input_transcript.delta" if !announcement => {
                 let delta = string(&e["delta"]);
+                tasks.heard(delta);
                 if hang_up.heard(delta) {
                     tx.send(Event::HangUp)?;
                     return Ok(());
@@ -656,7 +713,7 @@ fn exchange<S: Read + Write>(
             }
             "session.delegation.created" | "response.event" if !announcement => {
                 if let Some(event) = tasks.process(&e) {
-                    if matches!(event, Event::Calls(_)) && !spoken {
+                    if matches!(event, Event::Calls(..)) && !spoken {
                         return Err("no user input".into());
                     }
                     tx.send(event)?
@@ -923,7 +980,7 @@ mod tests {
         assert!(matches!(next(), Event::Ready));
         assert!(matches!(next(), Event::Speech));
         assert!(matches!(next(), Event::Pending(true)));
-        assert!(matches!(next(),Event::Calls(c) if c.len()==1));
+        assert!(matches!(next(),Event::Calls(c,None) if c.len()==1));
         input
             .send(WriteEvent::Reply(vec![(
                 "c".into(),
@@ -972,8 +1029,59 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(next(), Event::Transcript(_)));
+        for part in ["Железяка, в ча", "с ночи сделай громкость 20"]
+        {
+            send(
+                &mut server,
+                json!({"type":"session.input_transcript.delta","delta":part}),
+            )
+            .unwrap();
+            assert!(matches!(next(), Event::Speech));
+        }
+        send(&mut server,json!({"type":"session.delegation.created","delegation":{"id":"clock","target":"responses"}})).unwrap();
+        assert!(matches!(next(), Event::Pending(true)));
+        // The promise before the tool result must not reach the speaker.
+        send(
+            &mut server,
+            json!({"type":"session.output_audio.delta","delta":"AAAAAA=="}),
+        )
+        .unwrap();
+        for (name, id) in [
+            ("set_volume", "bad"),
+            ("get_alarms", "read"),
+            ("set_alarm", "save"),
+        ] {
+            send(&mut server,json!({"type":"response.event","delegation_id":"clock","event":{"type":"response.output_item.done","item":{"type":"function_call","name":name,"call_id":id}}})).unwrap();
+            send(&mut server,json!({"type":"response.event","delegation_id":"clock","event":{"type":"response.completed"}})).unwrap();
+            assert!(matches!(next(), Event::Calls(_, Some(cue)) if cue=="в час ночи"));
+            let answer = if name == "set_volume" {
+                err("schedule_required")
+            } else {
+                json!({"ok":true})
+            };
+            input
+                .send(WriteEvent::Reply(vec![(id.into(), answer)]))
+                .unwrap();
+            recv(&mut server, "response.item.create");
+            recv(&mut server, "response.create");
+        }
+        send(
+            &mut server,
+            json!({"type":"session.output_audio.delta","delta":"AAAAAA=="}),
+        )
+        .unwrap();
+        assert!(matches!(next(), Event::Audio(_)));
+        send(&mut server,json!({"type":"response.event","delegation_id":"clock","event":{"type":"response.completed"}})).unwrap();
+        assert!(matches!(next(), Event::Pending(false)));
         send(&mut server,json!({"type":"session.delegation.created","delegation":{"id":"search","target":"responses"}})).unwrap();
         assert!(matches!(next(), Event::Pending(true)));
+        // A separate utterance starts after 500 ms of silence.
+        let mut audio = vec![0; 16000];
+        audio.extend([5; 320]);
+        input.send(WriteEvent::Audio(audio)).unwrap();
+        for _ in 0..6 {
+            recv(&mut server, "session.input_audio.append");
+        }
         for part in [" От", "бой!"] {
             send(
                 &mut server,

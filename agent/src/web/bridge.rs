@@ -19,6 +19,7 @@ pub(super) fn call(name: &str, args: Value) -> Result<Value, &'static str> {
     if !matches!(
         name,
         "state"
+            | "schedule"
             | "memory"
             | "set_volume"
             | "control_player"
@@ -97,6 +98,9 @@ impl Bridge {
             return;
         }
         match name.as_str() {
+            "schedule" => {
+                let _ = reply.try_send(a.data.schedule(&profile::current().devices));
+            }
             "memory" => {
                 let _ = reply.try_send(a.data.snapshot());
             }

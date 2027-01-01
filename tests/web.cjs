@@ -6,6 +6,7 @@ const { chromium } = require("playwright"),
     const p = await browser.newPage({ viewport: { width: 360, height: 800 } });
     p.setDefaultTimeout(3500);
     let recentContext = false, showCosts = false;
+    const schedule = { timezone: "UTC+03:00", today: 20261231, alarms: [], queued: [] };
     let output = { mode: "local", address: "" };
     const receivers = ["00:11:22:33:44:55", "11:22:33:44:55:66"].map(
       address => ({ name: "Колонка", address, paired: true }),
@@ -82,6 +83,7 @@ const { chromium } = require("playwright"),
           v = output;
         }
       }
+      if (data.name === "schedule") v = schedule;
       if (data.name === "state")
         v = {
           status: "playing",
@@ -117,7 +119,7 @@ const { chromium } = require("playwright"),
     }
     assert(await p.isHidden("#outputMode"));
     assert((await p.textContent("#outputStatus")).includes("Капсула"));
-    for (const id of ["sound", "memory", "assistant", "costs", "devices", "bluetooth", "stations", "network"]) {
+    for (const id of ["sound", "memory", "assistant", "schedule", "costs", "devices", "bluetooth", "stations", "network"]) {
       await click("[data-page=" + id + "]");
       await p.waitForTimeout(100);
       assert(
@@ -126,7 +128,47 @@ const { chromium } = require("playwright"),
         ),
         id + " overflow",
       );
+      if (id === "schedule") {
+        await p.waitForSelector("#scheduleStatus:text('Нет активных')");
+        schedule.timer = { action: "control_player", value: "pause" };
+        schedule.timer_seconds = 3723;
+        schedule.alarms = [
+          {time:"09:05", date_yyyymmdd:20270101, action:"control_device", value:"light_on", label:"Свет · Включить"},
+          {time:"07:30", weekdays:[1,2,3,4,5], action:"ring", value:""},
+          {time:"20:00", date_yyyymmdd:20261231, action:"say", value:"Забрать посылку"},
+          {time:"10:00", weekdays:[6,7], action:"radio", value:"Джаз"},
+        ];
+        await click("[data-page=schedule]");
+        await p.waitForSelector("[role=timer]:text('01:02:03')");
+        await p.waitForSelector("[role=timer]:text('01:02:02')");
+        const items = await p.locator(".scheduleItem").allTextContents();
+        assert(items[0].includes("Сегодня, 31 декабря") && items[0].includes("Забрать посылку"));
+        assert(items[1].includes("Завтра, 1 января") && items[1].includes("Свет · Включить"));
+        assert(items[2].includes("По будням") && items[3].includes("По выходным"));
+        assert((await p.textContent(".countdown")).includes("Поставить на паузу"));
+        if (process.env.SCHEDULE_PREVIEW) {
+          await p.locator("#schedule").screenshot({path:"target/schedule-mobile.png"});
+          await p.setViewportSize({width:960,height:900});
+          await p.locator("#schedule").screenshot({path:"target/schedule-desktop.png"});
+          await p.setViewportSize({width:360,height:800});
+        }
+        schedule.timer = null;
+        schedule.ringing = schedule.ringing_timer = true;
+        schedule.queued = [{id:0,action:"ask",value:"<img src=x>" + "а".repeat(320)}];
+        schedule.alarms = [
+          {time:"22:30", weekdays:[1,4], action:"control_device",value:"missing"},
+          {time:"23:00", weekdays:[7], action:"set_audio_output",value:JSON.stringify({device:"Кухня",mode:"music"})},
+        ];
+        await click("[data-page=schedule]");
+        await p.waitForSelector(".scheduleAlert:text('Звонит таймер')");
+        const text = await p.textContent("#scheduleList");
+        assert(text.includes("Ожидают выполнения") && text.includes("<img src=x>"));
+        assert(text.includes("Действие недоступно · missing") && text.includes("Музыка · Кухня"));
+        assert.equal(await p.locator("#scheduleList img, [role=timer]").count(), 0);
+        assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      }
       if (id === "costs") {
+        assert.equal(await p.textContent("#scheduleList"), "");
         await p.waitForSelector("#costMessage:text('нет завершённых')");
         showCosts = true;
         await click("[data-page=costs]");
