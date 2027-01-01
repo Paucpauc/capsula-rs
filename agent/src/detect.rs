@@ -100,10 +100,12 @@ pub struct Block {
     pub p: f32,
     pub power: Option<f64>,
     pub clipped: Option<u32>,
+    pub compressed: Option<u32>,
 }
 
 #[derive(Default)]
 pub struct Voice {
+    pub sherpa: bool,
     // Absolute stream times, independent of socket backlog and delayed partials.
     pub blocks: std::collections::VecDeque<Block>,
 }
@@ -132,18 +134,32 @@ impl Voice {
         (count > 0).then(|| total / count as f64)
     }
 
-    pub fn quality(&self, words: &[Word]) -> Result<(), &'static str> {
+    fn quality(&self, words: &[Word], command: bool) -> Result<(), &'static str> {
         let Some(first) = words.first() else {
             return Ok(());
         };
         // Older stream-warm versions don't send decoder scores.
-        if words.iter().any(|w| w.score.is_some_and(|s| s < MIN_ASR)) {
-            return Err("low_asr");
-        }
+        // Zipformer emits log posteriors on a different scale from TinyASR.
         let last = words.last().unwrap();
         let start = millis(first.start);
         let end = millis(last.until()).max(millis(last.start) + 1);
-        match self.mean(start, end) {
+        let stats = self.measure(start, end);
+        // A linear speech/noise power ratio of 10 equals 10 dB.
+        let threshold = if !self.sherpa {
+            MIN_ASR
+        } else if command
+            && stats
+                .as_ref()
+                .is_some_and(|s| s.mean >= 0.75 && s.ratio >= 10.)
+        {
+            0.07
+        } else {
+            0.12
+        };
+        if words.iter().any(|w| w.score.is_some_and(|s| s < threshold)) {
+            return Err("low_asr");
+        }
+        match stats.map(|s| s.mean) {
             Some(mean) if mean < MIN_VAD => Err("low_vad"),
             None if words.iter().any(|w| w.score.is_some()) => Err("missing_vad"),
             _ => Ok(()),
@@ -154,6 +170,7 @@ impl Voice {
         // Only a continuous run touching the decoder timestamp can belong
         // to this word. A quiet block separates it from earlier speech.
         let stamp = millis(words[index].start);
+        let max_onset_ms = if self.sherpa { 450 } else { MAX_ONSET_MS };
         let mut start = stamp;
         for &Block { end, p, .. } in self.blocks.iter().rev() {
             let begin = end.saturating_sub(BLOCK_MS);
@@ -164,9 +181,9 @@ impl Voice {
                 break;
             }
             start = begin;
-            if stamp - start > MAX_ONSET_MS {
+            if stamp - start > max_onset_ms {
                 return Err(format!(
-                    "speech_before onset_ms_at_least={} max_onset_ms={MAX_ONSET_MS}",
+                    "speech_before onset_ms_at_least={} max_onset_ms={max_onset_ms}",
                     stamp - start
                 ));
             }
@@ -382,23 +399,20 @@ impl Detector {
             p: probability,
             power: None,
             clipped: None,
+            compressed: None,
         });
     }
     pub fn update(&mut self, mut words: Vec<Word>, frames: u64) {
         let now = frames as f64 / 16000.;
         let p = profile::current();
         let mut rejected = vec![];
-        let mut check = |i: usize, n: usize, reason: Option<&str>| {
-            let error = match reason {
-                Some(reason) => reason.to_string(),
-                None => match self
-                    .voice
-                    .before(&words, i)
-                    .and_then(|()| self.voice.quality(&words[i..i + n]).map_err(str::to_owned))
-                {
-                    Ok(()) => return true,
-                    Err(e) => e,
-                },
+        let mut check = |i: usize, n: usize, boundary: Result<(), String>, command: bool| {
+            let Err(error) = boundary.and_then(|()| {
+                self.voice
+                    .quality(&words[i..i + n], command)
+                    .map_err(str::to_owned)
+            }) else {
+                return true;
             };
             let text = words[i..i + n]
                 .iter()
@@ -420,14 +434,14 @@ impl Detector {
             if t == self.last_media {
                 return false;
             }
-            let reason = if t - self.last_media < 1. {
-                Some("cooldown")
+            let boundary = if t - self.last_media < 1. {
+                Err("cooldown".into())
             } else if !(0.0..=4.).contains(&(now - t)) {
-                Some("outside_command_window")
+                Err("outside_command_window".into())
             } else {
-                None
+                self.voice.before(&words, i)
             };
-            if check(i, n, reason) {
+            if check(i, n, boundary, true) {
                 command_start = Some(i);
                 true
             } else {
@@ -445,16 +459,18 @@ impl Detector {
                         && millis(words[end].start).saturating_sub(millis(words[end - 1].until()))
                             < GAP
                     {
-                        check(i, n, Some("following_words"));
+                        check(i, n, Err("following_words".into()), true);
                     }
                     true
                 });
             }
         }
         let prior_split = self.split.map(|v| v.0);
+        // Background speech can overlap a wake phrase. Only commands require a pause.
         let mut wake_allowed = |i: usize, n| {
             let t = words[i].start;
-            let ok = t > self.last_name && (0.0..=2.).contains(&(now - t)) && check(i, n, None);
+            let ok =
+                t > self.last_name && (0.0..=2.).contains(&(now - t)) && check(i, n, Ok(()), false);
             if ok && prior_split != Some(t) {
                 crate::diagnostics::matched(&self.voice, &words[i..i + n]);
             }
@@ -612,6 +628,7 @@ fn trailing_spike_at_pause_boundary() {
             p,
             power: None,
             clipped: None,
+            compressed: None,
         })
     };
     for end in (832..=1248).step_by(32) {
@@ -648,6 +665,7 @@ fn leading_pause_tracks_continuous_onset() {
             p: if end > 20960 { 0.865 } else { 0.01 },
             power: None,
             clipped: None,
+            compressed: None,
         });
     }
     assert_eq!(voice.before(&[word(21120)], 0), Ok(()));
@@ -673,4 +691,55 @@ fn leading_pause_tracks_continuous_onset() {
             .unwrap_err()
             .contains("speech_before pause_ms=416")
     );
+}
+
+#[test]
+fn sherpa_volume_command_onset_and_quality() {
+    let mut v = Voice {
+        sherpa: true,
+        ..Voice::default()
+    };
+    let word = |start: u64, score| Word {
+        text: "громче".into(),
+        start: start as f64 / 1000.,
+        end: Some(23.616),
+        score: Some(score),
+    };
+    // Reconstruct a continuous onset 280 ms before the 23320 ms token.
+    for end in (22016..=24256).step_by(32) {
+        let speech = end > 23040 && end <= 23616;
+        v.push(Block {
+            end,
+            p: if speech { 0.841 } else { 0.01 },
+            power: Some(if speech { 0.1559 } else { 0.001 }),
+            clipped: None,
+            compressed: None,
+        });
+    }
+    assert_eq!(v.before(&[word(23320, 0.243)], 0), Ok(()));
+    assert_eq!(v.before(&[word(23490, 0.243)], 0), Ok(()));
+    assert!(v.before(&[word(23491, 0.243)], 0).is_err());
+    let words = [word(23320, 0.091)];
+    assert_eq!(v.trailing(&words[0]), Ok(true));
+    assert_eq!(v.quality(&words, true), Ok(()));
+    assert_eq!(v.quality(&words, false), Err("low_asr"));
+    assert_eq!(v.quality(&[word(23320, 0.069)], true), Err("low_asr"));
+    for b in &mut v.blocks {
+        if b.p > SPEECH {
+            b.p = 0.74;
+        }
+    }
+    assert_eq!(v.quality(&words, true), Err("low_asr"));
+    for b in &mut v.blocks {
+        if b.p > SPEECH {
+            b.p = 0.841;
+            b.power = Some(0.01);
+        }
+    }
+    assert_eq!(v.quality(&words, true), Err("low_asr"));
+    for b in &mut v.blocks {
+        b.power = None;
+    }
+    assert_eq!(v.quality(&words, true), Err("low_asr"));
+    assert_eq!(v.quality(&[word(23320, 0.439)], true), Ok(()));
 }

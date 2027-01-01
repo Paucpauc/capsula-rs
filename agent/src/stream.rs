@@ -11,11 +11,14 @@ use std::{
 struct Event {
     #[serde(rename = "type")]
     kind: String,
+    base_ms: Option<u64>,
+    result: Option<crate::sherpa::ResultText>,
     tail: Option<Vec<Word>>,
     end_ms: Option<u64>,
     p: Option<f32>,
     power_nano: Option<u64>,
     clipped: Option<u32>,
+    compressed: Option<u32>,
     scores: Option<Vec<Option<f32>>>,
 }
 
@@ -77,9 +80,17 @@ impl Session {
                         p: e.p.ok_or(())?,
                         power: e.power_nano.map(|v| v as f64 * 1e-9),
                         clipped: e.clipped,
+                        compressed: e.compressed,
                     });
-                } else if e.kind == "partial" {
-                    let mut words = e.tail.ok_or(())?;
+                } else if e.kind == "partial" || e.kind == "sherpa" {
+                    let mut words = if e.kind == "sherpa" {
+                        self.detector.voice.sherpa = true;
+                        e.result
+                            .ok_or(())?
+                            .words(e.base_ms.ok_or(())?, &self.detector.voice)?
+                    } else {
+                        e.tail.ok_or(())?
+                    };
                     if let Some(scores) = e.scores.filter(|s| s.len() == words.len()) {
                         for (word, score) in words.iter_mut().zip(scores) {
                             word.score = score;
@@ -108,7 +119,7 @@ impl Session {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => {
                 self.receive(&data[..n])
-                    .map_err(|_| io::Error::other("TinyASR event"))?;
+                    .map_err(|_| io::Error::other("ASR event"))?;
             }
             Err(e)
                 if matches!(
@@ -118,7 +129,7 @@ impl Session {
             Err(e) => return Err(e),
         }
         if self.pending.len() + pcm.len() > 128000 {
-            return Err(io::Error::other("TinyASR backlog"));
+            return Err(io::Error::other("ASR backlog"));
         }
         self.pending.extend_from_slice(pcm);
         match conn.write(&self.pending[..self.pending.len().min(8192)]) {
@@ -273,7 +284,7 @@ mod commands {
         for (action, phrases) in [
             (
                 Some(Wake),
-                "«ЖЕЛЕЗЯКА!»|ЩИЛЕСЯКО|шелезя|лезяка|Шелезяк|шелезяка|Железяку|желе зяка скажи|желез яко",
+                "«ЖЕЛЕЗЯКА!»|ЩИЛЕСЯКО|шелезя|лезяка|Шелезяк|шелезяка|Железяку|желе зяка скажи|желез яко|была Маруся|это желе зяка|привет Маруся скажи",
             ),
             (Some(Pause), "пауза|паузу|остановись|стоп"),
             (Some(Play), "продолжи|продолжим|продолжить|продолжай|играй"),
@@ -285,7 +296,7 @@ mod commands {
             (Some(Down), "тише"),
             (
                 None,
-                "включи свет|выключи свет|не выключи свет|это пауза|это. пауза|скажи громче|была Маруся|это желе зяка|это включи свет|железо|железная",
+                "включи свет|выключи свет|не выключи свет|это пауза|это. пауза|скажи громче|это включи свет|железо|железная",
             ),
         ] {
             for phrase in phrases.split('|') {
@@ -319,13 +330,16 @@ mod commands {
                 .update(serde_json::from_value(tail).unwrap(), s.frames);
             assert_eq!(s.detector.poll(30400), expected);
         }
-        // Untranscribed speech before the word must block activation even
-        // if the decoder delivers the hypothesis after a long quiet tail.
-        for (p, expected) in [(0.98, None), (0.02, Some(Wake))] {
+        // With uninterrupted background speech, only wake phrases are allowed.
+        for (text, p, expected) in [
+            ("Маруся", 0.98, Some(Wake)),
+            ("пауза", 0.98, None),
+            ("пауза", 0.02, Some(Pause)),
+        ] {
             let mut s = Session::default();
             s.frames = 32000;
             for end in (32..=2000).step_by(32) {
-                let p = if end <= 384 {
+                let p = if end <= 512 {
                     p
                 } else if (512..=832).contains(&end) {
                     0.9
@@ -336,8 +350,8 @@ mod commands {
                     .unwrap();
                 s.receive(b"\n").unwrap();
             }
-            s.receive(partial("Маруся").as_bytes()).unwrap();
-            assert_eq!(s.detector.poll(s.frames), expected);
+            s.receive(scored(text, 0.9).as_bytes()).unwrap();
+            assert_eq!(s.detector.poll(s.frames + 6400), expected);
         }
     }
     #[test]
@@ -410,4 +424,54 @@ mod commands {
             assert_eq!(s.detector.poll(24000), None)
         }
     }
+}
+
+#[test]
+fn sherpa_revisions() {
+    use serde_json::json;
+    let mut s = Session::new(true);
+    for t in (32..=3400).step_by(32) {
+        s.detector.vad(
+            t,
+            if (2208..=2784).contains(&t) {
+                0.8
+            } else {
+                0.01
+            },
+        );
+    }
+    s.frames = 56000;
+    for (tokens, times, lp) in [
+        (vec![" привет", " же"], vec![0.2, 1.92], vec![-0.7, -2.26]),
+        (
+            vec![" привет", " же", "ле", "з", "я"],
+            vec![0.2, 1.92, 2.6, 2.64, 2.76],
+            vec![-0.7, -2.26, -1.58, -1.26, -2.70],
+        ),
+    ] {
+        let line = json!([{"type":"sherpa","base_ms":0,"result":{"tokens":tokens,"timestamps":times,"ys_probs":lp}}]);
+        s.receive(format!("{line}\n").as_bytes()).unwrap();
+    }
+    assert_eq!(s.detector.poll(s.frames), Some(Action::Wake));
+    assert_eq!(s.background(), "привет");
+    assert_eq!(s.detector.last_name, 2.176);
+}
+
+#[test]
+fn sherpa_command_with_offset() {
+    let mut s = Session::default();
+    for t in (12032..=14336).step_by(32) {
+        s.detector.vad(
+            t,
+            if (13024..=13536).contains(&t) {
+                0.9
+            } else {
+                0.01
+            },
+        );
+    }
+    s.frames = 14400 * 16;
+    let line = r#"[{"type":"sherpa","base_ms":12000,"result":{"tokens":[" па","у","за"],"timestamps":[0.64,0.76,1.4],"ys_probs":[-0.15,-0.8,-0.1]}}]"#;
+    s.receive(format!("{line}\n").as_bytes()).unwrap();
+    assert_eq!(s.detector.poll(s.frames + 6400), Some(Action::Pause));
 }

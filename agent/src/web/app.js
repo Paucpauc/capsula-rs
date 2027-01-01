@@ -671,18 +671,21 @@ async function recordMic() {
     });
     if (res.status === 403) return lock();
     if (!res.ok) throw Error((await res.json()).error);
+    const sherpa = res.headers.get("X-ASR-Engine") === "Sherpa";
     const reader = res.body.getReader();
     while (used < bytes.length) {
       const { value, done } = await reader.read();
       if (controller !== micRequest || done) break;
       bytes.set(value, used);
       used += value.length;
-      // Match stream.c's fixed /4096 scale and saturation. No auto gain.
+      // Mirror the active decoder, including Sherpa's soft knee at 75%.
       while (processed + 2 <= used) {
-        const x = Math.min(
-          32767,
-          Math.max(-32768, data.getInt16(processed, true) * 8),
-        );
+        let x = data.getInt16(processed, true) * 8;
+        const d = Math.abs(x) - 24576;
+        if (sherpa && d > 0) {
+          x = Math.round(Math.sign(x) * (24576 + d / (1 + d / 8192)));
+        }
+        x = Math.max(-32768, Math.min(32767, x));
         data.setInt16(processed, x, true);
         energy += (x / 32768) ** 2;
         processed += 2;

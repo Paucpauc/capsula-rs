@@ -31,6 +31,7 @@ mod detect;
 mod devices;
 mod diagnostics;
 mod media;
+mod sherpa;
 mod stream;
 mod tools;
 use capture::Capture;
@@ -80,10 +81,8 @@ impl Agent {
     fn open() -> io::Result<Self> {
         hardware::setup()?;
         let ini = fs::read_to_string(SETTINGS)?;
-        if option(&ini, "agent", "mic_source") != Some("speex")
-            || !Path::new("/home/tinyasr/streaming").exists()
-        {
-            return Err(io::Error::other("expected Speex and streaming TinyASR"));
+        if option(&ini, "agent", "mic_source") != Some("speex") || !wake::installed() {
+            return Err(io::Error::other("expected Speex and streaming ASR"));
         }
         let muted = pactl(&["get-source-mute", "mics"])
             .ok_or(io::Error::other("mute status"))?
@@ -219,7 +218,7 @@ impl Agent {
         self.live = Some(live);
         println!(
             "WAKE source={} wake_ms={}",
-            if voice { "TinyASR" } else { "button" },
+            if voice { wake::engine() } else { "button" },
             count / 16
         )
     }
@@ -298,7 +297,7 @@ impl Agent {
         self.frames = w.session.sent();
         use detect::Action::*;
         let Some(code) = code else { return };
-        println!("TinyASR command {code:?}");
+        println!("{} command {code:?}", wake::engine());
         match code {
             Wake => self.begin(true),
             Up | Down

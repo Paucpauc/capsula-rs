@@ -15,6 +15,9 @@ done
 echo "Services PSS $total KiB"
 for path in /proc/[0-9]*/exe; do
     case "$(readlink "$path")" in
+        */sherpa/stream)
+            pid=${path#/proc/}
+            report "${pid%/exe}" Sherpa ;;
         */tinyasr/stream|*/tinyasr/stream-warm|*/tinyasr/context)
             pid=${path#/proc/}
             report "${pid%/exe}" TinyASR ;;

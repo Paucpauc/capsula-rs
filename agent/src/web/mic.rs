@@ -1,4 +1,4 @@
-//! One authenticated, bounded preview of the PCM fed to TinyASR.
+//! One authenticated, bounded preview of the PCM fed to ASR.
 //! Never wait for the browser on the capture thread.
 use super::*;
 use std::sync::mpsc::{self, SyncSender};
@@ -66,7 +66,11 @@ pub(super) fn preview(s: &mut impl Write, state: &Mutex<State>, cookie: &str) ->
             break;
         }
         if !started {
-            s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n")?;
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-ASR-Engine: {}\r\n\r\n",
+                crate::wake::engine()
+            )?;
             started = true;
         }
         s.write_all(&batch[..used])?;
@@ -80,7 +84,7 @@ pub(super) fn preview(s: &mut impl Write, state: &Mutex<State>, cookie: &str) ->
             s,
             409,
             "application/json",
-            r#"{"error":"Нет сигнала TinyASR. Включите микрофон и дождитесь окончания диалога."}"#,
+            r#"{"error":"Нет сигнала ASR. Включите микрофон и дождитесь окончания диалога."}"#,
             "",
         )?;
     }

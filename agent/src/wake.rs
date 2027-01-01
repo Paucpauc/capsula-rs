@@ -10,7 +10,25 @@ use std::{
 
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
-const ROOT: &str = "/home/tinyasr";
+static SHERPA: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| Path::new("/home/sherpa/start.sh").is_file());
+pub fn engine() -> &'static str {
+    if *SHERPA { "Sherpa" } else { "TinyASR" }
+}
+pub fn root() -> &'static Path {
+    Path::new(if *SHERPA {
+        "/home/sherpa"
+    } else {
+        "/home/tinyasr"
+    })
+}
+pub fn installed() -> bool {
+    if *SHERPA {
+        root().join("stream").is_file()
+    } else {
+        root().join("streaming").exists()
+    }
+}
 const RUNTIME: &str = "/tmp/capsula-asr";
 
 fn private_listener(dir: &Path) -> io::Result<(String, UnixListener)> {
@@ -45,8 +63,8 @@ pub struct Worker {
 }
 impl Worker {
     pub fn start() -> io::Result<Self> {
-        if fs::metadata(ROOT)?.permissions().mode() & 0o077 != 0 {
-            return Err(io::Error::other("TinyASR permissions"));
+        if fs::metadata(root())?.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other("ASR permissions"));
         }
         let avail = fs::read_to_string("/proc/meminfo")?
             .lines()
@@ -58,25 +76,34 @@ impl Worker {
                     .ok()
             })
             .unwrap_or(0);
-        if avail < 78 * 1024 {
-            return Err(io::Error::other("TinyASR memory"));
+        if avail < (if *SHERPA { 125 } else { 78 }) * 1024 {
+            return Err(io::Error::other("ASR memory"));
         }
         let (path, listener) = private_listener(Path::new(RUNTIME))?;
-        let warm = Path::new("/home/tinyasr/stream-warm").exists();
-        let mut cmd = Command::new(if warm {
+        let warm = !*SHERPA && root().join("stream-warm").exists();
+        let mut cmd = Command::new(if *SHERPA {
+            "/bin/sh"
+        } else if warm {
             "/home/tinyasr/stream-warm"
         } else {
             "/home/tinyasr/stream"
         });
         let profile = profile::current();
         let hints = profile.commands();
-        println!("TinyASR command hints={}", hints.lines().count());
+        println!("{} command hints={}", engine(), hints.lines().count());
+        if *SHERPA {
+            cmd.arg("start.sh");
+        }
         cmd.env("CAPSULA_COMMANDS", hints)
-            .current_dir(ROOT)
+            .current_dir(root())
             .arg(&path)
             .env("MALLOC_ARENA_MAX", "1")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(if *SHERPA {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
             .stdin(Stdio::null());
         if warm {
             cmd.arg("--reuse");
@@ -84,10 +111,15 @@ impl Worker {
         // SAFETY: only async-signal-safe platform calls between fork and exec.
         #[cfg(target_os = "linux")]
         unsafe {
-            cmd.pre_exec(|| {
+            let bytes = if *SHERPA {
+                180 * 1024 * 1024
+            } else {
+                110000 * 1024
+            };
+            cmd.pre_exec(move || {
                 let limit = libc::rlimit {
-                    rlim_cur: 110000 * 1024,
-                    rlim_max: 110000 * 1024,
+                    rlim_cur: bytes,
+                    rlim_max: bytes,
                 };
                 if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
                     return Err(io::Error::last_os_error());
@@ -123,7 +155,7 @@ impl Worker {
                 }
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
-                        && self.started.elapsed().as_secs() < 5
+                        && self.started.elapsed().as_secs() < if *SHERPA { 90 } else { 5 }
                         && self.child.try_wait().ok()?.is_none() =>
                 {
                     return Some(None);
