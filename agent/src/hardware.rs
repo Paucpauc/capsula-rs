@@ -132,6 +132,7 @@ pub fn pactl(args: &[&str]) -> Option<String> {
 }
 pub(crate) mod cast;
 mod levels;
+pub(crate) mod remote;
 pub use levels::{save_volume, set_volume, volume};
 fn parse_output(config: &str) -> Option<(&str, &str)> {
     let mut fields = config.split_whitespace();

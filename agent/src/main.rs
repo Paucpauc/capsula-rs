@@ -594,6 +594,9 @@ impl Agent {
             self.button(k)
         }
         self.schedules();
+        if let Some(action) = hardware::remote::poll() {
+            self.media.command(action)
+        }
         self.media.tick(self.duck.is_some());
         self.sync();
         let announcement = self.live.as_ref().is_some_and(|l| l.announcement);

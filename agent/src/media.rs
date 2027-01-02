@@ -408,8 +408,16 @@ impl Media {
             self.last_check = Some(Instant::now());
             let (tx, rx) = mpsc::channel();
             self.checking = Some(rx);
+            let status = if self.playing() {
+                "playing"
+            } else if self.paused || self.phone == phone::State::Paused {
+                "paused"
+            } else {
+                "idle"
+            };
             let track = hardware::cast::streaming().then(|| self.track.clone());
             std::thread::spawn(move || {
+                hardware::remote::bluetooth(status);
                 let phone = phone::watch(duck);
                 if let Some(track) = track {
                     hardware::cast::update(track.as_ref(), phone == phone::State::Playing);

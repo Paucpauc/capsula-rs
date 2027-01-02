@@ -61,7 +61,7 @@ fn token(path: &Path) -> Option<String> {
     valid_token(t.as_bytes()).then(|| t.into())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Song {
     id: String,
     title: String,
@@ -87,6 +87,8 @@ struct Queue {
     #[serde(rename = "radioSessionId", skip_serializing_if = "String::is_empty")]
     session: String,
     recent: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<Song>,
     pos: usize,
     tracks: Vec<Song>,
 }
@@ -109,12 +111,32 @@ impl Queue {
     }
     fn restore(&self, url: &str) -> Option<media::Track> {
         let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
-        let song = self.current()?;
-        let id = song.key();
-        (host.ends_with(".strm.yandex.net")
-            && !id.is_empty()
-            && path.split(|c: char| !c.is_ascii_digit()).any(|v| v == id))
-        .then(|| song.track(url.into()))
+        if !host.ends_with(".strm.yandex.net") {
+            return None;
+        }
+        // Previous can play an earlier item while pos stays at the furthest
+        // resolved track. It can also cross the boundary between Wave batches.
+        let played = self.tracks.get(..self.pos)?;
+        let matches = |key: &str| {
+            !key.is_empty() && path.split(|c: char| !c.is_ascii_digit()).any(|v| v == key)
+        };
+        if let Some(song) = played
+            .iter()
+            .rev()
+            .chain(self.previous.iter().rev())
+            .find(|s| matches(s.key()))
+        {
+            return Some(song.track(url.into()));
+        }
+        // Older queue files retained IDs only. Keep playback controls working
+        // without attributing the current queue item's metadata to this song.
+        self.recent
+            .iter()
+            .any(|id| matches(id.split(':').next().unwrap_or_default()))
+            .then(|| media::Track {
+                url: url.into(),
+                ..Default::default()
+            })
     }
     fn refill(
         &self,
@@ -160,6 +182,17 @@ impl Queue {
             recent,
             ..Default::default()
         };
+        if !fresh {
+            q.previous = self
+                .previous
+                .iter()
+                .chain(&self.tracks)
+                .rev()
+                .take(10)
+                .cloned()
+                .collect();
+            q.previous.reverse();
+        }
         if data["terminated"] != true {
             q.session = data["radioSessionId"]
                 .as_str()
@@ -409,6 +442,20 @@ mod tests {
         assert!(q.restore(url).is_none());
         q.pos = 2;
         assert!(q.restore(url).is_none());
+    }
+    #[test]
+    fn restore_after_previous_across_batches() {
+        let url = "https://node.strm.yandex.net/123.xyz";
+        let mut q = saved()
+            .refill(false, |_, _| {
+                Ok(json!({"sequence":[{"track":{"id":"43","title":"Later"}}]}))
+            })
+            .unwrap();
+        assert_eq!(q.restore(url).unwrap().title, "Current");
+        assert!(q.restore("https://node.strm.yandex.net/43").is_none());
+        q.previous.clear();
+        assert!(q.restore(url).unwrap().title.is_empty());
+        assert!(q.restore("https://other.example/123").is_none());
     }
     #[test]
     fn continue_and_skip_duplicates() {

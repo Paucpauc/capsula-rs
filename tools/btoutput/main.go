@@ -189,18 +189,25 @@ func run(args []string) (any, error) {
 	return nil, errors.New("not found")
 }
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "avrcp" {
+		if err := avrcp(os.Stdin); err != nil {
+			println(err.Error())
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "cast" {
 		ctx, cancel := context.WithCancel(context.Background())
-		updates := make(chan trackLabel, 1)
+		updates := make(chan trackUpdate, 1)
 		go func() {
 			defer cancel()
 			input := json.NewDecoder(os.Stdin)
 			for {
-				var label trackLabel
+				var label trackUpdate
 				if input.Decode(&label) != nil {
 					return
 				}
-				if label.Title != "" {
+				if label.Title != "" || label.Status != "" {
 					select {
 					case updates <- label:
 					case <-ctx.Done():

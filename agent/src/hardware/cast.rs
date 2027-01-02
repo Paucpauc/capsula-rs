@@ -46,13 +46,21 @@ pub fn update(track: Option<&media::Track>, phone_playing: bool) {
     } else {
         player("status").map(|s| media::describe(&s, track))
     };
-    if let Some(next) = info.as_ref().and_then(metadata)
+    if let Some(info) = info
+        && matches!(string(&info["status"]), "playing" | "paused" | "idle")
+        && let next = update_message(&info)
         && let Some(session) = SESSION.lock().unwrap().as_mut()
         && session.last != next
         && publish(&mut session.child, &next).is_ok()
     {
         session.last = next;
     }
+}
+
+fn update_message(info: &Value) -> Value {
+    let mut next = metadata(info).unwrap_or_else(|| json!({}));
+    next["status"] = info["status"].clone();
+    next
 }
 
 pub fn valid(id: &str) -> bool {
@@ -119,7 +127,10 @@ pub fn start(id: &str) -> Result<(), &'static str> {
         .spawn()
         .map_err(|_| "cast_start")?;
     let info = media::current_track(media::Media::restore().track.as_ref());
-    let last = metadata(&info).unwrap_or_else(|| json!({"title":"Капсула"}));
+    let mut last = update_message(&info);
+    if last.get("title").is_none() {
+        last["title"] = json!("Капсула")
+    }
     if publish(&mut child, &last).is_err() {
         child.stdin.take();
         let _ = child.wait();
@@ -133,6 +144,7 @@ pub fn start(id: &str) -> Result<(), &'static str> {
         return Err("cast_unavailable");
     }
     stop();
+    remote::listen(id.into(), reader);
     *SESSION.lock().unwrap() = Some(Session { child, last });
     Ok(())
 }
