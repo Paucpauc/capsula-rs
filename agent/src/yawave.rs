@@ -67,6 +67,37 @@ struct Song {
     title: String,
     #[serde(default)]
     artist: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cover: Option<String>,
+}
+fn cover(track: &Value) -> Option<String> {
+    [&track["coverUri"], &track["albums"][0]["coverUri"]]
+        .into_iter()
+        .find_map(|v| {
+            let raw = v.as_str()?;
+            let path = raw
+                .strip_prefix("https://")
+                .or_else(|| raw.strip_prefix("//"))
+                .unwrap_or(raw);
+            // Desktop clients receive a separate Music CDN hostname.
+            let (host, path) = path.split_once('/')?;
+            if !matches!(
+                host,
+                "avatars.yandex.net" | "music-avatars.music.yandex.net"
+            ) {
+                return None;
+            }
+            let path = path.replace("%%", "600x600");
+            if path.is_empty()
+                || path.len() > 512
+                || !path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+            {
+                return None;
+            }
+            Some(format!("https://{host}/{path}"))
+        })
 }
 impl Song {
     fn key(&self) -> &str {
@@ -78,6 +109,7 @@ impl Song {
             title: self.title.clone(),
             artist: self.artist.clone(),
             station: None,
+            cover: self.cover.clone(),
         }
     }
 }
@@ -214,6 +246,7 @@ impl Queue {
             let song = Song {
                 id: id.into(),
                 title: title.into(),
+                cover: cover(t),
                 artist: string(&t["artists"][0]["name"]).into(),
             };
             if Some(key) == last {
@@ -377,23 +410,44 @@ impl Client {
             })
     }
 }
+fn client(timeout: u64) -> Option<Client> {
+    Some(Client {
+        auth: format!("OAuth {}", token(Path::new(TOKEN))?),
+        http: ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(secs(timeout)))
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into(),
+    })
+}
+// Older on-device queues contain the track ID but no artwork.
+fn artwork(id: &str) -> Option<String> {
+    let data = client(3)?.get(&format!("/tracks/{}", escape(id)))?;
+    cover(&data["result"][0])
+}
+pub fn saved_cover(track: &media::Track) -> Option<String> {
+    let queue = Queue::load()?;
+    let song = queue.tracks.iter().chain(&queue.previous).find(|s| {
+        s.title == track.title
+            && s.artist == track.artist
+            && !s.key().is_empty()
+            && track
+                .url
+                .split(|c: char| !c.is_ascii_digit())
+                .any(|v| v == s.key())
+    })?;
+    artwork(song.key())
+}
 pub enum Mode {
     Play,
     Next,
 }
 pub fn track(mode: Mode) -> Option<media::Track> {
     let _guard = BUSY.try_lock().ok()?;
-    let client = Client {
-        auth: format!("OAuth {}", token(Path::new(TOKEN))?),
-        http: ureq::Agent::config_builder()
-            .proxy(None)
-            .timeout_global(Some(secs(15)))
-            .https_only(true)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build()
-            .into(),
-    };
+    let client = client(15)?;
     let mut q = Queue::load().unwrap_or_default();
     let fresh = matches!(mode, Mode::Play);
     if fresh || q.pos == q.tracks.len() {
@@ -401,7 +455,15 @@ pub fn track(mode: Mode) -> Option<media::Track> {
             .refill(fresh, |endpoint, body| client.batch(endpoint, body))
             .ok()?;
     }
-    let result = q.advance(|id| client.resolve(id));
+    let mut result = q.advance(|id| client.resolve(id));
+    if let Some(t) = result.as_mut()
+        && t.cover.is_none()
+        && let Some(song) = q.current()
+        && let Some(image) = artwork(song.key())
+    {
+        t.cover = Some(image.clone());
+        q.tracks[q.pos - 1].cover = Some(image);
+    }
     // Persist skipped entries too, so a bad batch cannot stall every retry.
     store::atomic(Path::new(STATE), &serde_json::to_vec(&q).ok()?).ok()?;
     result
@@ -549,5 +611,42 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(token(&path).is_none());
         fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn cover_survives_queue_and_restoration() {
+    let mut q = Queue::default()
+        .refill(true, |_, _| {
+            Ok(json!({"sequence":[{"track":{
+                "id":"123","title":"Track","coverUri":"avatars.yandex.net/get-music-content/1/%%",
+                "albums":[{"coverUri":"avatars.yandex.net/get-music-content/2/%%"}]
+            }}]}))
+        })
+        .unwrap();
+    let url = "https://node.strm.yandex.net/123.mp3";
+    let t = q.advance(|_| Some(url.into())).unwrap();
+    assert_eq!(
+        t.cover.as_deref(),
+        Some("https://avatars.yandex.net/get-music-content/1/600x600")
+    );
+    let saved: Queue = serde_json::from_slice(&serde_json::to_vec(&q).unwrap()).unwrap();
+    assert_eq!(saved.restore(url).unwrap().cover, t.cover);
+    assert_eq!(
+        cover(&json!({"albums":[{"coverUri":"https://avatars.yandex.net/album/%%"}]})).as_deref(),
+        Some("https://avatars.yandex.net/album/600x600")
+    );
+    assert_eq!(
+        cover(&json!({"coverUri":"music-avatars.music.yandex.net/get-music-content/1/album-2/%%"}))
+            .as_deref(),
+        Some("https://music-avatars.music.yandex.net/get-music-content/1/album-2/600x600")
+    );
+    for invalid in [
+        "music-avatars.music.yandex.net.example.org/art/%%",
+        "https://example.org/%%",
+        "avatars.yandex.net@example.org/x",
+        "avatars.yandex.net/a?key=b",
+    ] {
+        assert!(cover(&json!({"coverUri":invalid})).is_none());
     }
 }

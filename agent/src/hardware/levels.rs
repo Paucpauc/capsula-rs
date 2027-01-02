@@ -34,19 +34,25 @@ pub fn set_volume(n: i32) -> bool {
         return false;
     }
     LEVELS.lock().unwrap().insert(id.to_owned(), n as u8);
+    if cast::valid(id) {
+        cast::volume(n);
+    }
     ui(&format!("overlay volume {n} 5000"));
     true
 }
-pub fn restore(id: &str) -> Result<(), &'static str> {
+pub(super) fn saved(id: &str) -> i32 {
     let saved = LEVELS
         .lock()
         .unwrap()
         .get(id)
         .copied()
         .filter(|v| *v <= 100);
-    let n = saved
+    saved
         .map(i32::from)
-        .unwrap_or_else(|| read("master").unwrap_or(25).clamp(0, 35));
+        .unwrap_or_else(|| read("master").unwrap_or(25).clamp(0, 35))
+}
+pub fn restore(id: &str) -> Result<(), &'static str> {
+    let n = saved(id);
     if pactl(&["set-sink-volume", &bt_sink(id), &format!("{n}%")]).is_none() {
         return Err("volume");
     }

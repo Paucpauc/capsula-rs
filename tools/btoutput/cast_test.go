@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"golang.org/x/net/dns/dnsmessage"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,7 +54,7 @@ func TestCastFrame(t *testing.T) {
 }
 
 func TestLoadTrack(t *testing.T) {
-	first := loadTrack("http://example.org/live", 2, trackLabel{"Трек", "Артист"})
+	first := loadTrack("http://example.org/live", 2, trackLabel{Title: "Трек", Artist: "Артист"})
 	next := loadTrack("http://example.org/live", 3, trackLabel{Title: "Радио"})
 	media := first["media"].(fields)
 	metadata := media["metadata"].(fields)
@@ -62,5 +64,30 @@ func TestLoadTrack(t *testing.T) {
 	after := next["media"].(fields)
 	if after["contentId"] == media["contentId"] || after["metadata"].(fields)["artist"] != nil {
 		t.Fatal(next)
+	}
+}
+
+func TestDirectQueue(t *testing.T) {
+	var update trackUpdate
+	if err := json.Unmarshal([]byte(`{"status":"playing","title":"Track","artist":"Artist","url":"https://example.org/song?sig=opaque","cover":"https://example.org/art","mime":"audio/mpeg","seq":1,"volume":23}`), &update); err != nil {
+		t.Fatal(err)
+	}
+	var r remote
+	for _, live := range []bool{true, false} {
+		update.Live = live
+		load := loadTrack("http://local/relay", 4, update.trackLabel)
+		items := r.queue(load, "http://local/relay?track=4")["items"].([]fields)
+		media := items[1]["media"].(fields)
+		if items[1]["autoplay"] != false || media["contentId"] != update.URL || media["contentType"] != "audio/mpeg" || (media["streamType"] == "LIVE") != live || update.Volume != 23 {
+			t.Fatal(items)
+		}
+		if media["metadata"].(fields)["images"].([]fields)[0]["url"] != update.Cover {
+			t.Fatal(media)
+		}
+		for _, i := range []int{0, 2} {
+			if !strings.HasPrefix(items[i]["media"].(fields)["contentId"].(string), "http://local/relay?track=4&nav=") {
+				t.Fatal("signed URL used for navigation")
+			}
+		}
 	}
 }

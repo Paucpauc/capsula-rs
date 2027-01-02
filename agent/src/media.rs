@@ -7,6 +7,7 @@ pub struct Track {
     pub(super) url: String,
     pub(super) title: String,
     pub(super) artist: String,
+    pub(super) cover: Option<String>,
     pub station: Option<radio::Station>,
 }
 enum Job {
@@ -71,8 +72,9 @@ pub fn remote_or_resume(action: &str) -> Value {
         _ => prepare("play_radio", &json!({"query":"","favorites":false})),
     }
 }
-fn play(url: &str, send: impl Fn(&str) -> Option<String>) -> bool {
-    send(&format!("play {url}")).is_some_and(|r| r.starts_with("ok "))
+fn play(track: &Track, send: impl Fn(&str) -> Option<String>) -> bool {
+    hardware::cast::play(track)
+        || send(&format!("play {}", track.url)).is_some_and(|r| r.starts_with("ok "))
 }
 
 fn field<'a>(status: &'a str, key: &str) -> Option<&'a str> {
@@ -229,7 +231,7 @@ impl Media {
         }
     }
     pub fn start(&mut self, t: Track) -> Value {
-        if !play(&t.url, player) {
+        if !play(&t, player) {
             return err("player_unavailable");
         }
         if let Some(s) = &t.station {
@@ -349,7 +351,7 @@ impl Media {
                 let Some(previous) = self.history.back() else {
                     return Some(err("no_previous_track"));
                 };
-                if !play(&previous.url, &send) {
+                if !play(previous, &send) {
                     return Some(err("player_unavailable"));
                 }
                 if let Some(old) = self.track.take() {
@@ -361,7 +363,7 @@ impl Media {
             }
             "Next" => {
                 if let Some(t) = self.forward.last() {
-                    if !play(&t.url, &send) {
+                    if !play(t, &send) {
                         return Some(err("player_unavailable"));
                     }
                     let t = self.forward.pop().unwrap();
@@ -442,7 +444,7 @@ impl Media {
                     self.start(t);
                 }
             } else if let Some(t) = t
-                && play(&t.url, player)
+                && play(&t, player)
             {
                 self.advance(t);
             } else {
@@ -492,6 +494,7 @@ fn now_playing() {
         url: "https://signed".into(),
         title: "Песня".into(),
         artist: "Группа".into(),
+        cover: None,
         station: None,
     };
     let check = |s| describe(s, Some(&wave));

@@ -30,7 +30,9 @@ fn decode(action: &str) -> Option<&'static str> {
 pub fn listen(output: String, reader: impl BufRead + Send + 'static) {
     std::thread::spawn(move || {
         for line in reader.lines().map_while(Result::ok) {
-            if let Some(action) = decode(&line) {
+            if let Some(seq) = line.strip_prefix("Relay ").and_then(|v| v.parse().ok()) {
+                cast::relay(seq);
+            } else if let Some(action) = decode(&line) {
                 let _ = COMMANDS.0.try_send(Event {
                     output: output.clone(),
                     action,

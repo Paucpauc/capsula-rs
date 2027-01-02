@@ -64,6 +64,9 @@ pub fn ui(cmd: &str) {
     udp(8766, cmd, false);
 }
 pub fn player(cmd: &str) -> Option<String> {
+    cast::control(cmd).or_else(|| local_player(cmd))
+}
+fn local_player(cmd: &str) -> Option<String> {
     udp(8767, cmd, true)
 }
 pub fn sync(ini: &str, mode: &str) {

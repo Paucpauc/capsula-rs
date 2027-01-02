@@ -145,8 +145,11 @@ func serveAudio(ctx context.Context, l net.Listener, ip net.IP, path string, cur
 }
 
 type trackLabel struct {
-	Title  string
-	Artist string
+	Title            string
+	Artist           string
+	URL, MIME, Cover string
+	Live             bool
+	Seq              uint64
 }
 
 func loadTrack(url string, request int, label trackLabel) fields {
@@ -155,7 +158,17 @@ func loadTrack(url string, request int, label trackLabel) fields {
 		metadata["artist"] = label.Artist
 	}
 	media := fields{"contentId": fmt.Sprintf("%s?track=%d", url, request), "streamType": "LIVE", "contentType": "audio/flac", "metadata": metadata}
-	return fields{"type": "LOAD", "requestId": request, "autoplay": true, "media": media}
+	if label.Cover != "" {
+		metadata["images"] = []fields{{"url": label.Cover}}
+	}
+	if label.URL != "" {
+		media["contentId"] = label.URL
+		media["contentType"] = label.MIME
+		if !label.Live {
+			media["streamType"] = "BUFFERED"
+		}
+	}
+	return fields{"type": "LOAD", "requestId": request, "autoplay": label.URL == "", "media": media}
 }
 
 func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
@@ -221,7 +234,17 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 	defer timeout.Stop()
 	var transport, session string
 	ready := false
-	var pending, shown trackLabel
+	// Wait for the first source before starting a receiver stream.
+	var first trackUpdate
+	select {
+	case first = <-updates:
+	case <-ctx.Done():
+		return nil
+	case <-timeout.C:
+		return errors.New("missing initial source")
+	}
+	pending := first.trackLabel
+	var shown trackLabel
 	request := 1
 	loading := false
 	var prefix *preroll
@@ -229,9 +252,13 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 	var previous int
 	var rateRequest int
 	var controls remote
-	var paused bool
+	paused := first.Status == "paused" || first.Status == "idle"
 	var retryNavigation <-chan time.Time
-	var plain bool
+	var plain, fallback bool
+	volume := max(0, min(100, first.Volume))
+	var volumeRequest int
+	var awaitingVolume, started bool
+	var waitingRelay bool
 	var loadRequest fields
 	command := func(kind string, rate int) error {
 		request++
@@ -245,23 +272,51 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 	// The default receiver ignores metadata edits to a playing queue item.
 	// Keep the app session alive and reload only after a stable label change.
 	var refresh <-chan time.Time
+	setLevel := func(mediaID, level int) error {
+		request++
+		volumeRequest = request
+		awaitingVolume = true
+		return send(c, transport, mediaNS, fields{"type": "SET_VOLUME", "requestId": request, "mediaSessionId": mediaID, "volume": fields{"level": float64(level) / 100}})
+	}
 	load := func() error {
 		request++
 		if prefix != nil {
 			previous = prefix.session
 		}
 		prefix = &preroll{track: strconv.Itoa(request)}
-		current.Store(prefix)
+		poll = nil
+		awaitingVolume = false
+		started = false
+		waitingRelay = false
+		if pending.URL != "" {
+			current.Store(nil)
+		} else {
+			current.Store(prefix)
+		}
 		shown = pending
 		loading = true
 		timeout.Reset(18 * time.Second)
 		retryNavigation = nil
 		loadRequest = loadTrack("http://"+l.Addr().String()+path, request, shown)
-		queue := controls.queue(loadRequest)
+		queue := controls.queue(loadRequest, "http://"+l.Addr().String()+path+"?track="+prefix.track)
 		if plain {
 			return send(c, transport, mediaNS, loadRequest)
 		}
 		return send(c, transport, mediaNS, queue)
+	}
+	relay := func() error {
+		if !ready {
+			fallback = true
+			pending.URL = ""
+			pending.Seq = 0
+			return load()
+		}
+		if !waitingRelay {
+			fmt.Println("Relay", shown.Seq)
+		}
+		waitingRelay = true
+		timeout.Reset(5 * time.Second)
+		return nil
 	}
 	defer func() {
 		if session != "" {
@@ -274,11 +329,28 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 			return nil
 		case update := <-updates:
 			label := update.trackLabel
+			oldVolume := volume
+			volume = max(0, min(100, update.Volume))
 			switch update.Status {
 			case "paused", "idle":
 				paused = true
 			case "playing":
 				paused = false
+			}
+			if label.Title != "" && label != pending && (label.URL != "" || pending.URL != "") {
+				pending = label
+				refresh = nil
+				if transport != "" {
+					if err = load(); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if shown.URL != "" && !controls.jumping && oldVolume != volume && prefix != nil && prefix.session != 0 {
+				if err = setLevel(prefix.session, volume); err != nil {
+					return err
+				}
 			}
 			if !loading && prefix != nil && !controls.jumping && paused != controls.paused {
 				kind := "PLAY"
@@ -295,6 +367,7 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 				refresh = time.After(1200 * time.Millisecond)
 			}
 		case <-retryNavigation:
+			retryNavigation = nil
 			if err = load(); err != nil {
 				return err
 			}
@@ -311,6 +384,12 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 			}
 			poll = time.After(250 * time.Millisecond)
 		case <-timeout.C:
+			if shown.URL != "" && !waitingRelay {
+				if err = relay(); err != nil {
+					return err
+				}
+				continue
+			}
 			return errors.New("receiver timeout")
 		case <-heartbeat.C:
 			if err = send(c, "receiver-0", heartbeatNS, fields{"type": "PING"}); err != nil {
@@ -325,10 +404,22 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 				if err = send(c, "receiver-0", heartbeatNS, fields{"type": "PONG"}); err != nil {
 					return err
 				}
-			case "INVALID_REQUEST", "INVALID_PLAYER_STATE", "LOAD_FAILED":
-				if loading && !plain && m.RequestID == loadRequest["requestId"] {
+			case "INVALID_REQUEST", "INVALID_PLAYER_STATE", "LOAD_FAILED", "LOAD_CANCELLED":
+				if loadRequest != nil && m.RequestID != 0 && m.RequestID < loadRequest["requestId"].(int) {
+					continue
+				}
+				if loading && !plain && loadRequest != nil && m.RequestID == loadRequest["requestId"] {
 					plain = true
 					if err = load(); err != nil {
+						return err
+					}
+					continue
+				}
+				if controls.jumping {
+					continue
+				}
+				if shown.URL != "" {
+					if err = relay(); err != nil {
 						return err
 					}
 					continue
@@ -337,9 +428,9 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 				if loading && rateRequest != 0 && m.RequestID == rateRequest {
 					continue
 				}
-				return errors.New(m.Type + " " + m.Reason)
-			case "CLOSE", "LAUNCH_ERROR", "LOAD_CANCELLED":
-				return errors.New(m.Type + " " + m.Reason)
+				return errors.New(m.Type)
+			case "CLOSE", "LAUNCH_ERROR":
+				return errors.New(m.Type)
 			case "RECEIVER_STATUS":
 				var status struct {
 					Applications []struct{ AppID, TransportID, SessionID string }
@@ -378,8 +469,76 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 					continue
 				}
 				state := status[0]
+				if waitingRelay || loadRequest == nil {
+					continue
+				}
+				if loading && state.Media.ContentID != "" && state.Media.ContentID != loadRequest["media"].(fields)["contentId"] {
+					continue
+				}
+				if !loading && state.MediaSessionID != prefix.session && controls.urls[state.Media.ContentID] == "" {
+					continue
+				}
 				if loading && previous != 0 && state.MediaSessionID == previous && state.Media.ContentID != loadRequest["media"].(fields)["contentId"] {
 					continue
+				}
+				if shown.URL != "" {
+					if !loading && state.PlayerState == "IDLE" && state.IdleReason == "CANCELLED" && !controls.jumping {
+						fmt.Println("Stop")
+						controls.jumping = true
+						continue
+					}
+					if state.PlayerState == "IDLE" && state.IdleReason == "ERROR" && !controls.jumping && controls.urls[state.Media.ContentID] == "" {
+						if err = relay(); err != nil {
+							return err
+						}
+						continue
+					}
+					if state.PlayerState == "IDLE" && state.IdleReason == "FINISHED" && !loading {
+						if !controls.jumping {
+							fmt.Println("Next")
+							controls.jumping = true
+							retryNavigation = time.After(15 * time.Second)
+						}
+						continue
+					}
+					if loading && prefix.session == 0 && state.MediaSessionID != 0 && (state.PlayerState == "PAUSED" || state.PlayerState == "PLAYING" || (state.PlayerState == "IDLE" && state.IdleReason == "")) {
+						prefix.session = state.MediaSessionID
+						if err = setLevel(prefix.session, volume); err != nil {
+							return err
+						}
+						continue
+					}
+					if awaitingVolume && m.RequestID == volumeRequest {
+						awaitingVolume = false
+						if state.Volume.Level == nil || int(*state.Volume.Level*100+0.5) != volume {
+							if err = relay(); err != nil {
+								return err
+							}
+							continue
+						}
+						if loading && !started {
+							started = true
+							if !paused && state.PlayerState != "PLAYING" {
+								if err = command("PLAY", 0); err != nil {
+									return err
+								}
+								continue
+							}
+						}
+					}
+					if loading {
+						if !started || (state.PlayerState != "PLAYING" && !(paused && state.PlayerState == "PAUSED")) {
+							continue
+						}
+						controls.paused = state.PlayerState == "PAUSED"
+						loading = false
+						timeout.Stop()
+						if !ready {
+							ready = true
+							fmt.Println("READY")
+						}
+						continue
+					}
 				}
 				if !loading && ready {
 					if action := controls.observe(state); action != "" {
@@ -399,6 +558,13 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 					return errors.New(state.IdleReason)
 				}
 				if state.PlayerState == "PLAYING" && loading {
+					// PulseAudio already applies the saved level on the relay.
+					// Reset inherited Cast stream gain during the silent prefix.
+					if prefix.session == 0 && state.MediaSessionID != 0 && state.Volume.Level != nil && *state.Volume.Level != 1 {
+						if err = setLevel(state.MediaSessionID, 100); err != nil {
+							return err
+						}
+					}
 					if rate := prefix.advance(state); rate != 0 {
 						if err = command("SET_PLAYBACK_RATE", rate); err != nil {
 							return err
@@ -425,7 +591,11 @@ func cast(ctx context.Context, id string, updates <-chan trackUpdate) error {
 				}
 				if state.PlayerState == "PLAYING" && !ready {
 					ready = true
-					fmt.Println("READY")
+					if fallback {
+						fmt.Println("RELAY")
+					} else {
+						fmt.Println("READY")
+					}
 				}
 			}
 		}

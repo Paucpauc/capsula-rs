@@ -14,9 +14,13 @@ const (
 )
 
 type mediaStatus struct {
-	Media                     struct{ ContentID string }
-	PlayerState, IdleReason   string
-	MediaSessionID            int
+	Media                   struct{ ContentID string }
+	PlayerState, IdleReason string
+	MediaSessionID          int
+	Volume                  struct {
+		Level *float64
+		Muted bool
+	}
 	CurrentTime, PlaybackRate float64
 }
 

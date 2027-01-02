@@ -3,6 +3,7 @@ package main
 type trackUpdate struct {
 	trackLabel
 	Status string
+	Volume int
 }
 
 // The middle queue item is the actual live stream. The adjacent items are
@@ -13,9 +14,12 @@ type remote struct {
 	jumping bool
 }
 
-func (r *remote) queue(load fields) fields {
+func (r *remote) queue(load fields, navigation ...string) fields {
 	media := load["media"].(fields)
 	base := media["contentId"].(string)
+	if len(navigation) > 0 {
+		base = navigation[0]
+	}
 	r.urls = map[string]string{base + "&nav=prev": "Previous", base + "&nav=next": "Next"}
 	r.paused = false
 	r.jumping = false
@@ -24,7 +28,7 @@ func (r *remote) queue(load fields) fields {
 	}
 	return fields{"type": "QUEUE_LOAD", "requestId": load["requestId"], "startIndex": 1, "repeatMode": "REPEAT_OFF", "items": []fields{
 		item(base+"&nav=prev", "Предыдущий"),
-		{"media": media, "autoplay": true, "preloadTime": 0},
+		{"media": media, "autoplay": load["autoplay"], "preloadTime": 0},
 		item(base+"&nav=next", "Следующий"),
 	}}
 }
